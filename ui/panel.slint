@@ -1,0 +1,436 @@
+import { Button, ComboBox, ScrollView } from "std-widgets.slint";
+import "./fonts/Anuphan.ttf";
+
+export struct GlassColors {
+    glass: color,
+    deep-glass: color,
+    light-bloom: color,
+    color-bloom: color,
+    highlight: color,
+    shadow: color,
+    ink: color,
+    muted: color,
+    focus: color,
+    line: color,
+    control: color,
+    active-control: color,
+    hover: color,
+    selection: color,
+    selected-text-bg: color,
+    error: color,
+}
+
+export struct DesktopTile {
+    name: string,
+    icon: image,
+    has-icon: bool,
+}
+
+export component Panel inherits Window {
+    title: "Desktop Panel";
+    no-frame: true;
+    background: transparent;
+    preferred-width: 1140px;
+    preferred-height: 620px;
+    default-font-family: "Anuphan";
+    in property <GlassColors> colors;
+    in property <image> frosted-wallpaper;
+    in property <image> surface-grain;
+    in property <bool> has-wallpaper;
+    in-out property <int> theme-index;
+
+    in property <[DesktopTile]> tiles;
+    in property <int> total;
+    in property <int> selected: -1;
+    in property <bool> expanded;
+    in property <bool> loading;
+    in property <bool> launching;
+    in property <bool> hotkey-available: true;
+    in property <bool> load-failed;
+    in property <string> message;
+    in-out property <string> query;
+    out property <int> columns: max(1, floor((root.width - 2 * root.surface-inset - 46px) / 103px));
+    private property <length> row-height: 85px;
+    // The translucent margin gives the shadow room to fade before Windows clips it.
+    private property <length> surface-inset: 28px;
+    private property <bool> compact-header: root.width < 570px;
+    private property <length> content-top: root.compact-header ? 128px : 88px;
+
+    callback dismiss();
+    callback search-changed();
+    callback navigate(int);
+    callback activate(int);
+    callback retry();
+    callback theme-changed(int);
+    forward-focus: search-input;
+
+    public function focus-search() {
+        search-input.focus();
+    }
+
+    public function reset-scroll() {
+        scroller.content-y = 0px;
+    }
+
+    changed selected => {
+        if (root.selected >= 0) {
+            let top = floor(root.selected / root.columns) * root.row-height;
+            if (top < -scroller.content-y) {
+                scroller.content-y = -top;
+            } else if (top + root.row-height > -scroller.content-y + scroller.visible-height) {
+                scroller.content-y = scroller.visible-height - top - root.row-height;
+            }
+        }
+    }
+
+    keyboard := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            if (theme-picker.has-focus) {
+                return reject;
+            }
+            if (event.modifiers.control || event.modifiers.shift || event.modifiers.alt) {
+                return reject;
+            }
+            if (event.text == Key.Return && root.selected >= 0) {
+                root.activate(root.selected);
+                return accept;
+            }
+            if (event.text == Key.UpArrow) {
+                search-input.focus();
+                root.navigate(2);
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                search-input.focus();
+                root.navigate(3);
+                return accept;
+            }
+            if (root.selected >= 0 && event.text == Key.LeftArrow) {
+                search-input.focus();
+                root.navigate(0);
+                return accept;
+            }
+            if (root.selected >= 0 && event.text == Key.RightArrow) {
+                search-input.focus();
+                root.navigate(1);
+                return accept;
+            }
+            return reject;
+        }
+
+        surface := Rectangle {
+            x: root.surface-inset;
+            y: root.surface-inset;
+            width: parent.width - 2 * root.surface-inset;
+            height: parent.height - 2 * root.surface-inset;
+            border-radius: 25px;
+            background: #0b122301;
+            drop-shadow-color: root.colors.shadow;
+            drop-shadow-blur: 15px;
+            drop-shadow-offset-y: 3px;
+            opacity: root.expanded ? 1 : 0;
+            transform-scale: root.expanded ? 1 : 0.96;
+            animate opacity { duration: 190ms; easing: ease-out; }
+            animate transform-scale { duration: 220ms; easing: spring(0.12); }
+
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-radius: parent.border-radius;
+                clip: true;
+
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    background: @linear-gradient(130deg, root.colors.glass, root.colors.deep-glass);
+                }
+
+                if root.has-wallpaper : Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.frosted-wallpaper;
+                    image-fit: cover;
+                    opacity: 0.09;
+                    accessible-role: none;
+                }
+
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    property <length> glow-radius: max(self.width * 0.68, self.height * 0.90);
+                    property <length> glow-x: self.width * 0.17;
+                    property <length> glow-y: self.height * 0.86;
+                    background: @radial-gradient(circle self.glow-radius at self.glow-x self.glow-y,
+                        root.colors.light-bloom 0%,
+                        root.colors.light-bloom.transparentize(1) 100%);
+                }
+
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    property <length> glow-radius: max(self.width * 0.68, self.height * 0.90);
+                    property <length> glow-x: self.width * 0.91;
+                    property <length> glow-y: self.height * 0.15;
+                    background: @radial-gradient(circle self.glow-radius at self.glow-x self.glow-y,
+                        root.colors.color-bloom 0%,
+                        root.colors.color-bloom.transparentize(1) 100%);
+                }
+
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.surface-grain;
+                    image-fit: preserve;
+                    horizontal-tiling: repeat;
+                    vertical-tiling: repeat;
+                    accessible-role: none;
+                }
+
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    border-radius: parent.border-radius;
+                    border-width: 1px;
+                    border-color: @linear-gradient(150deg, root.colors.highlight, root.colors.line 90%);
+                }
+            }
+
+            Rectangle {
+                x: 25px;
+                y: 17px;
+                width: parent.width - 50px;
+                height: root.compact-header ? 93px : 52px;
+
+                Text {
+                    x: 0px;
+                    y: 0px;
+                    width: max(1px, (root.compact-header ? parent.width - 66px : search-box.x) - 14px);
+                    height: 34px;
+                    text: "Desktop";
+                    color: root.colors.ink;
+                    font-size: 29px;
+                    font-weight: 680;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    x: 1px;
+                    y: 34px;
+                    width: max(1px, (root.compact-header ? parent.width - 66px : search-box.x) - 14px);
+                    height: 18px;
+                    text: root.loading ? "กำลังอ่าน Desktop…"
+                        : root.query != "" ? root.tiles.length + " จาก " + root.total + " รายการ"
+                        : root.total + " รายการ";
+                    color: root.colors.muted;
+                    font-size: 13px;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                search-box := Rectangle {
+                    width: root.compact-header ? max(1px, theme-picker.x - 10px) : clamp(parent.width * 0.37, 87px, 400px);
+                    height: 40px;
+                    x: root.compact-header ? 0px : theme-picker.x - self.width - 10px;
+                    y: root.compact-header ? 56px : 6px;
+                    background: search-input.has-focus ? root.colors.active-control : root.colors.control;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: search-input.has-focus ? root.colors.focus : root.colors.line;
+
+                    Rectangle {
+                        x: 14px;
+                        y: 12px;
+                        width: 13px;
+                        height: 13px;
+                        border-radius: 7px;
+                        border-color: root.colors.muted;
+                        border-width: 1.5px;
+                        Rectangle {
+                            x: 9px;
+                            y: 11px;
+                            width: 6px;
+                            height: 1.5px;
+                            border-radius: 1px;
+                            transform-rotation: 45deg;
+                            background: root.colors.muted;
+                        }
+                    }
+
+                    Text {
+                        x: 39px;
+                        y: 0px;
+                        width: parent.width - 50px;
+                        height: parent.height;
+                        text: "ค้นหาใน Desktop";
+                        font-size: 15px;
+                        color: root.colors.muted;
+                        vertical-alignment: center;
+                        visible: root.query == "";
+                        overflow: elide;
+                    }
+
+                    search-input := TextInput {
+                        x: 39px;
+                        y: 0px;
+                        width: parent.width - 50px;
+                        height: parent.height;
+                        text <=> root.query;
+                        single-line: true;
+                        color: root.colors.ink;
+                        font-size: 15px;
+                        vertical-alignment: center;
+                        selection-background-color: root.colors.selected-text-bg;
+                        selection-foreground-color: #ffffff;
+                        accessible-label: "ค้นหาใน Desktop";
+                        edited => { root.search-changed(); }
+                        accepted => { root.activate(max(0, root.selected)); }
+                    }
+                }
+
+                theme-picker := ComboBox {
+                    width: root.compact-header ? 112px : 135px;
+                    height: 40px;
+                    x: parent.width - self.width - (root.compact-header ? 0px : 66px);
+                    y: root.compact-header ? 56px : 6px;
+                    accessible-label: "ธีม";
+                    model: ["ธีมอัตโนมัติ", "หมอกฟ้า", "ลาเวนเดอร์", "เซจ", "มิดไนต์", "พีชชมพู"];
+                    current-index <=> root.theme-index;
+                    selected => { root.theme-changed(self.current-index); }
+                }
+
+                Button {
+                    x: parent.width - 56px;
+                    y: 6px;
+                    width: 56px;
+                    height: 40px;
+                    text: "ซ่อน";
+                    clicked => { root.dismiss(); }
+                }
+            }
+
+            Rectangle {
+                x: 25px;
+                y: root.content-top - 11px;
+                width: parent.width - 50px;
+                height: 1px;
+                background: root.colors.line;
+            }
+
+            scroller := ScrollView {
+                x: 23px;
+                y: root.content-top;
+                width: parent.width - 46px;
+                height: max(1px, parent.height - root.content-top - 37px);
+                visible: root.tiles.length > 0;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, ceil(root.tiles.length / root.columns) * root.row-height);
+
+                for item[index] in root.tiles : Rectangle {
+                    property <bool> highlighted: root.selected == index;
+                    property <length> column-width: scroller.visible-width / root.columns;
+                    x: mod(index, root.columns) * self.column-width + 4px;
+                    y: floor(index / root.columns) * root.row-height + 4px;
+                    width: self.column-width - 8px;
+                    height: root.row-height - 8px;
+                    border-radius: 13px;
+                    border-width: self.highlighted ? 1px : 0px;
+                    border-color: root.colors.focus;
+                    background: self.highlighted ? root.colors.selection : pointer.has-hover ? root.colors.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: item.name;
+                    accessible-action-default => { root.activate(index); }
+
+                    Image {
+                        x: (parent.width - self.width) / 2;
+                        y: 6px;
+                        width: 42px;
+                        height: 42px;
+                        source: item.icon;
+                        visible: item.has-icon;
+                        image-fit: contain;
+                    }
+
+                    if !item.has-icon : Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: 13px;
+                        width: 29px;
+                        height: 36px;
+                        border-radius: 5px;
+                        background: root.colors.control;
+                        border-color: root.colors.line;
+                        border-width: 1px;
+                    }
+
+                    Text {
+                        x: 5px;
+                        y: 49px;
+                        width: parent.width - 10px;
+                        height: 23px;
+                        text: item.name;
+                        color: root.colors.ink;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    pointer := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { root.activate(index); }
+                    }
+                }
+            }
+
+            if root.tiles.length == 0 : VerticalLayout {
+                x: 34px;
+                y: root.content-top;
+                width: parent.width - 68px;
+                height: max(1px, parent.height - root.content-top - 36px);
+                alignment: center;
+                spacing: 12px;
+                Text {
+                    text: root.loading ? "กำลังอ่านรายการ Desktop…"
+                        : root.load-failed ? "อ่านรายการ Desktop ไม่สำเร็จ"
+                        : root.query != "" ? "ไม่พบรายการที่ตรงกับคำค้น" : "Desktop ไม่มีรายการ";
+                    font-size: 17px;
+                    color: root.colors.muted;
+                    horizontal-alignment: center;
+                }
+                if root.load-failed : HorizontalLayout {
+                    alignment: center;
+                    Button {
+                        text: "ลองใหม่";
+                        clicked => { root.retry(); }
+                    }
+                }
+            }
+
+            Text {
+                x: 25px;
+                y: parent.height - 34px;
+                width: parent.width - 50px;
+                height: 26px;
+                color: root.message != "" ? root.colors.error : root.colors.muted;
+                font-size: 13px;
+                horizontal-alignment: root.message != "" || root.launching ? left : right;
+                vertical-alignment: center;
+                overflow: elide;
+                text: root.message != "" ? root.message
+                    : root.launching ? "กำลังเปิดรายการ…"
+                    : root.hotkey-available ? "Ctrl+Alt+Space      Esc เพื่อซ่อน" : "Esc เพื่อซ่อน";
+            }
+        }
+    }
+}

@@ -1,0 +1,42 @@
+[package]
+name = "desktop-panel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+build = "build.rs"
+
+[[bin]]
+name = "desktop-panel"
+path = "src/main.rs"
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
+raw-window-handle = "0.6"
+unicode-normalization = "0.1.26"
+slint = { version = "1.19.1", default-features = false, features = [
+    "accessibility",
+    "backend-winit",
+    "compat-1-2",
+    "raw-window-handle-06",
+    "renderer-femtovg",
+    "renderer-software",
+    "std",
+] }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+slint-build = { version = "1.19.1", default-features = false, features = ["compat-1-18"] }
