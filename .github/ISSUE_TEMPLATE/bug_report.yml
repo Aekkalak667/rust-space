@@ -1,0 +1,75 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Rust Space
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **Rust Space**! Please fill in the details below so we can reproduce and fix the issue quickly.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+      placeholder: Describe what went wrong...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps to reproduce the behavior.
+      placeholder: |
+        1. Open Rust Space with Ctrl+Alt+Space
+        2. Right-click an item and select ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Rust Space Version
+      description: e.g. v0.2.0 (MSI) or commit hash if built from source.
+      placeholder: "v0.2.0"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version & Display Scale
+      description: Run `winver` for Windows build and note display scaling (e.g. 100%, 125%, 150%, multi-monitor).
+      placeholder: "Windows 11 24H2 (Build 26100), 125% scaling"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Installation Method
+      options:
+        - MSI Installer (Interactive Wizard)
+        - MSI Installer (Silent CLI)
+        - Built from Source (cargo)
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context / Screenshots
+      description: Add screenshots, settings (theme, hide desktop icons, single/double click), or relevant notes.
+    validations:
+      required: false

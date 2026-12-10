@@ -3,6 +3,13 @@ name = "rust-space"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
+description = "A fast, native Windows desktop workspace and launcher built with Rust and Slint."
+license = "MIT"
+repository = "https://github.com/Aekkalak667/rust-space"
+homepage = "https://github.com/Aekkalak667/rust-space"
+readme = "README.md"
+keywords = ["windows", "desktop", "launcher", "slint", "win32"]
+categories = ["os::windows-apis", "gui"]
 build = "build.rs"
 
 [[bin]]
