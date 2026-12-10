@@ -98,6 +98,8 @@ pub(crate) struct Preferences {
     pub(crate) start_with_windows: bool,
     #[serde(default = "default_true")]
     pub(crate) double_click_open: bool,
+    #[serde(default)]
+    pub(crate) hide_desktop_icons: bool,
     pub(crate) hotkey: String,
     pub(crate) font: i32,
     pub(crate) text_scale: i32,
@@ -121,6 +123,7 @@ impl Default for Preferences {
             sort_order: 0,
             start_with_windows: false,
             double_click_open: true,
+            hide_desktop_icons: false,
             hotkey: Hotkey::default().to_string(),
             font: 0,
             text_scale: 0,
@@ -213,6 +216,7 @@ mod tests {
         assert_eq!(settings.sort_order, 0);
         assert!(!settings.start_with_windows);
         assert!(settings.double_click_open);
+        assert!(!settings.hide_desktop_icons);
     }
 
     #[test]
@@ -222,6 +226,7 @@ mod tests {
             sort_order: 2,
             start_with_windows: true,
             double_click_open: false,
+            hide_desktop_icons: true,
             ..Default::default()
         };
         settings
@@ -235,6 +240,7 @@ mod tests {
         assert_eq!(restored.sort_order, 2);
         assert!(restored.start_with_windows);
         assert!(!restored.double_click_open);
+        assert!(restored.hide_desktop_icons);
     }
 
     #[test]
@@ -250,6 +256,7 @@ mod tests {
         assert_eq!(restored.sort_order, 0);
         assert!(!restored.start_with_windows);
         assert!(restored.double_click_open);
+        assert!(!restored.hide_desktop_icons);
     }
 
     #[test]

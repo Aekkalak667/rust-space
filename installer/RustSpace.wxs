@@ -50,8 +50,16 @@
                   Impersonate="yes"
                   Return="ignore" />
 
+    <CustomAction Id="RemoveHiddenIconsMarker"
+                  Directory="System64Folder"
+                  ExeCommand='"[System64Folder]reg.exe" delete "HKCU\Software\Rust Space" /v DesktopIconsHiddenByApp /f'
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
     <InstallExecuteSequence>
       <Custom Action="RemoveAutorunEntry" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="RemoveHiddenIconsMarker" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
     </InstallExecuteSequence>
 
     <Feature Id="RustSpace" Title="Rust Space">

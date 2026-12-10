@@ -157,6 +157,7 @@ struct Session {
     request_serial: u64,
     opening: Option<u64>,
     mutating: Option<(u64, MutationKind)>,
+    native_menu: Option<u64>,
     cut_identities: BTreeSet<String>,
     pending_rename_index: Option<usize>,
     pending_permanent_delete: Vec<usize>,
@@ -189,6 +190,7 @@ struct Application {
     message_timer: Timer,
     viewport_pending: Cell<bool>,
     picker_open: Cell<bool>,
+    native_menu_open: Cell<bool>,
     focus_hook_attached: Cell<bool>,
     previewed_theme: Cell<i32>,
     previewed_imported: Cell<i32>,
@@ -387,6 +389,7 @@ impl Application {
             message_timer: Timer::default(),
             viewport_pending: Cell::new(false),
             picker_open: Cell::new(false),
+            native_menu_open: Cell::new(false),
             focus_hook_attached: Cell::new(false),
             previewed_theme: Cell::new(0),
             previewed_imported: Cell::new(-1),
@@ -689,6 +692,8 @@ impl Application {
         self.panel
             .set_double_click_open(preferences.double_click_open);
         self.panel
+            .set_hide_desktop_icons(preferences.hide_desktop_icons);
+        self.panel
             .set_sort_order(preferences.sort_order.clamp(0, 3));
         self.panel.set_shortcut(preferences.hotkey.as_str().into());
         self.panel.set_font_choice(preferences.font.clamp(0, 3));
@@ -757,13 +762,21 @@ impl Application {
             return;
         }
         let size = WindowSize::from_index(draft.size);
-        let (resized, icon_style_changed, prefer_shell_changed, english_changed) = {
+        let (
+            resized,
+            icon_style_changed,
+            prefer_shell_changed,
+            english_changed,
+            hide_desktop_icons_changed,
+        ) = {
             let mut preferences = self.preferences.borrow_mut();
             let resized = preferences.size != size;
             let icon_style = draft.icon_style.clamp(0, 2);
             let icon_style_changed = preferences.icon_style != icon_style;
             let prefer_shell_changed = (preferences.icon_style == 1) != (icon_style == 1);
             let english_changed = preferences.english != draft.english;
+            let hide_desktop_icons_changed =
+                preferences.hide_desktop_icons != draft.hide_desktop_icons;
             preferences.theme = Theme::from_index(draft.theme);
             preferences.size = size;
             preferences.english = draft.english;
@@ -771,6 +784,7 @@ impl Application {
             preferences.auto_hide_on_blur = draft.auto_hide_on_blur;
             preferences.start_with_windows = draft.start_with_windows;
             preferences.double_click_open = draft.double_click_open;
+            preferences.hide_desktop_icons = draft.hide_desktop_icons;
             preferences.hotkey = shortcut;
             preferences.font = draft.font.clamp(0, 3);
             preferences.text_scale = draft.text_scale.clamp(0, 2);
@@ -781,10 +795,15 @@ impl Application {
                 icon_style_changed,
                 prefer_shell_changed,
                 english_changed,
+                hide_desktop_icons_changed,
             )
         };
         if english_changed {
             native::set_tray_language(draft.english);
+        }
+        if hide_desktop_icons_changed {
+            let _ = native::set_windows_desktop_icons_hidden(draft.hide_desktop_icons);
+            native::set_tray_desktop_icons_hidden(draft.hide_desktop_icons);
         }
         self.apply_preferences();
         self.sync_categories();
@@ -1229,7 +1248,7 @@ impl Application {
     }
 
     fn hide(&self) {
-        if self.picker_open.get() {
+        if self.picker_open.get() || self.native_menu_open.get() {
             return;
         }
         let pending = {
@@ -1898,8 +1917,62 @@ impl Application {
             "inspect-icon" => self.inspect_icon(visible),
             "empty-recycle-bin" => self.empty_recycle_bin(),
             "recycle" => self.delete_entries(self.target_entry_indices(visible), false),
+            "native-menu" => self.show_native_context_menu(visible, false),
+            "native-menu-extended" => self.show_native_context_menu(visible, true),
             _ => {}
         }
+    }
+
+    fn show_native_context_menu(&self, visible: i32, extended: bool) {
+        if self.native_menu_open.get() {
+            return;
+        }
+        let Ok(visible) = usize::try_from(visible) else {
+            return;
+        };
+        let mut session = self.session.borrow_mut();
+        if !session.visibility.expanded
+            || self.panel.get_loading()
+            || self.panel.get_dialog() != 0
+            || session.opening.is_some()
+            || session.mutating.is_some()
+            || session.native_menu.is_some()
+        {
+            return;
+        }
+        let Some(&index) = session.visible.get(visible) else {
+            return;
+        };
+        session.request_serial = session.request_serial.wrapping_add(1);
+        let (request, generation) = (session.request_serial, session.generation);
+        self.native_menu_open.set(true);
+        session.native_menu = Some(request);
+        native::lower_window(self.panel.window());
+        if self
+            .shell
+            .send(Command::ShowNativeContextMenu {
+                generation,
+                index,
+                extended,
+                request,
+            })
+            .is_err()
+        {
+            self.native_menu_open.set(false);
+            session.native_menu = None;
+        }
+    }
+
+    fn toggle_desktop_icons(&self) {
+        let next = {
+            let mut preferences = self.preferences.borrow_mut();
+            preferences.hide_desktop_icons = !preferences.hide_desktop_icons;
+            preferences.hide_desktop_icons
+        };
+        let _ = native::set_windows_desktop_icons_hidden(next);
+        native::set_tray_desktop_icons_hidden(next);
+        self.panel.set_hide_desktop_icons(next);
+        self.save_preferences();
     }
 
     fn empty_action(&self, action: &str) {
@@ -2881,6 +2954,40 @@ impl Application {
                     }
                 }
             }
+            Event::NativeMenuFinished {
+                request,
+                invoked,
+                result,
+            } => {
+                let expanded = {
+                    let mut session = self.session.borrow_mut();
+                    if session.native_menu != Some(request) {
+                        return;
+                    }
+                    session.native_menu = None;
+                    session.visibility.expanded
+                };
+                self.native_menu_open.set(false);
+                match result {
+                    Ok(()) => {
+                        if invoked {
+                            self.refresh();
+                        } else if expanded {
+                            native::present(self.panel.window(), None);
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Rust Space native context menu: {error}");
+                        self.panel.set_message(
+                            self.local("เปิดเมนู Windows ไม่สำเร็จ", "Could not open the Windows menu")
+                                .into(),
+                        );
+                        if expanded {
+                            native::present(self.panel.window(), None);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2914,6 +3021,7 @@ fn native_event(event: native::Event) {
                 let should_hide = app.preferences.borrow().auto_hide_on_blur
                     && app.panel.get_dialog() == 0
                     && !app.picker_open.get()
+                    && !app.native_menu_open.get()
                     && session.visibility.expanded
                     && session.mutating.is_none();
                 drop(session);
@@ -2926,6 +3034,7 @@ fn native_event(event: native::Event) {
                 app.panel.invoke_open_settings();
             }
             native::Event::Refresh => app.refresh(),
+            native::Event::ToggleDesktopIcons => app.toggle_desktop_icons(),
             native::Event::Quit => {
                 let _ = slint::quit_event_loop();
             }
@@ -2954,6 +3063,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.panel.set_shortcut(shortcut.to_string().into());
     let host = native::Host::create(native_event, shortcut)?;
     native::set_tray_language(app.preferences.borrow().english);
+    let hide_desktop_icons = app.preferences.borrow().hide_desktop_icons;
+    if hide_desktop_icons {
+        let _ = native::set_windows_desktop_icons_hidden(true);
+    } else {
+        native::restore_windows_desktop_icons_if_hidden_by_app();
+    }
+    native::set_tray_desktop_icons_hidden(hide_desktop_icons);
     app.panel.set_hotkey_available(host.hotkey_available);
     if !std::env::args_os().skip(1).any(|arg| arg == "--background") {
         Timer::single_shot(Duration::ZERO, || with_app(Application::show));

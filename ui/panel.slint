@@ -20,6 +20,7 @@ export struct SettingsDraft {
     auto-hide-on-blur: bool,
     start-with-windows: bool,
     double-click-open: bool,
+    hide-desktop-icons: bool,
 }
 
 export struct DesktopTile {
@@ -148,6 +149,7 @@ export component Panel inherits Window {
     in property <bool> auto-hide-on-blur: true;
     in property <bool> start-with-windows: false;
     in property <bool> double-click-open: true;
+    in property <bool> hide-desktop-icons: false;
     in property <bool> can-paste: false;
     in-out property <int> item-dialog-mode;
     in-out property <string> item-dialog-value;
@@ -204,6 +206,7 @@ export component Panel inherits Window {
     private property <bool> draft-auto-hide-on-blur: true;
     private property <bool> draft-start-with-windows: false;
     private property <bool> draft-double-click-open: true;
+    private property <bool> draft-hide-desktop-icons: false;
     private property <int> draft-font;
     private property <int> draft-text-scale;
     private property <int> draft-icon-style;
@@ -296,6 +299,7 @@ export component Panel inherits Window {
         draft-auto-hide-on-blur = auto-hide-on-blur;
         draft-start-with-windows = start-with-windows;
         draft-double-click-open = double-click-open;
+        draft-hide-desktop-icons = hide-desktop-icons;
         draft-shortcut = shortcut;
         draft-font = font-choice;
         draft-text-scale = text-scale;
@@ -882,9 +886,13 @@ export component Panel inherits Window {
                                 self.ctrl-down = event.modifiers.control;
                             }
                             if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right && !root.selection-mode) {
-                                let tx = scroller.x + parent.x + self.mouse-x;
-                                let ty = scroller.y + parent.y + scroller.content-y + self.mouse-y;
-                                root.open-tile-menu(index, item, tx, ty);
+                                if (event.modifiers.shift) {
+                                    root.tile-action(index, "native-menu-extended");
+                                } else {
+                                    let tx = scroller.x + parent.x + self.mouse-x;
+                                    let ty = scroller.y + parent.y + scroller.content-y + self.mouse-y;
+                                    root.open-tile-menu(index, item, tx, ty);
+                                }
                             }
                         }
                     }
@@ -1078,7 +1086,7 @@ export component Panel inherits Window {
                     clicked => { root.tile-menu-index = -1; root.focus-search(); }
                 }
                 Rectangle {
-                    width: min(244px, max(1px, parent.width - 16px));
+                    width: min(264px, max(1px, parent.width - 16px));
                     height: tile-menu-layout.preferred-height;
                     x: clamp(root.tile-menu-x, 8px, max(8px, parent.width - self.width - 8px));
                     y: clamp(root.tile-menu-y, 8px, max(8px, parent.height - self.height - 8px));
@@ -1205,6 +1213,16 @@ export component Panel inherits Window {
                                 root.tile-action(idx, "properties");
                             }
                         }
+                        Action {
+                            height: 32px; label-size: 13; align-start: true;
+                            text: root.tr("ตัวเลือก Windows เพิ่มเติม…", "Show more Windows options…"); drawing: Icons.more; icon-size: 16px;
+                            quiet: true; palette: root.palette; motion: root.animations;
+                            clicked => {
+                                let idx = root.tile-menu-index;
+                                root.tile-menu-index = -1;
+                                root.tile-action(idx, "native-menu");
+                            }
+                        }
                         if root.tile-menu-tile.has-icon && (root.icon-style == 1 || root.tile-menu-tile.kind == TileKind.shell) : Action {
                             height: 32px; label-size: 13; align-start: true;
                             text: root.tr("ปรับไอคอน", "Adjust icon"); drawing: Icons.appearance; icon-size: 16px;
@@ -1322,6 +1340,7 @@ export component Panel inherits Window {
                     auto-hide-on-blur <=> root.draft-auto-hide-on-blur;
                     start-with-windows <=> root.draft-start-with-windows;
                     double-click-open <=> root.draft-double-click-open;
+                    hide-desktop-icons <=> root.draft-hide-desktop-icons;
                     shortcut <=> root.draft-shortcut; font-choice <=> root.draft-font;
                     text-scale <=> root.draft-text-scale; icon-style <=> root.draft-icon-style;
                     artwork <=> root.draft-artwork;
@@ -1343,7 +1362,8 @@ export component Panel inherits Window {
                             artwork: root.draft-artwork, text-scale: root.draft-text-scale, icon-style: root.draft-icon-style,
                             auto-hide-on-blur: root.draft-auto-hide-on-blur,
                             start-with-windows: root.draft-start-with-windows,
-                            double-click-open: root.draft-double-click-open
+                            double-click-open: root.draft-double-click-open,
+                            hide-desktop-icons: root.draft-hide-desktop-icons
                         });
                     }
                 }

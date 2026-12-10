@@ -35,7 +35,7 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW,
 };
@@ -71,6 +71,9 @@ const INSTANCE_NAME: PCWSTR = w!("Local\\RustSpace.Instance");
 const REOPEN_MESSAGE_NAME: PCWSTR = w!("RustSpace.Reopen");
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("RustSpace");
+const APP_REG_SUBKEY: PCWSTR = w!("Software\\Rust Space");
+const HIDDEN_ICONS_MARKER_VALUE: PCWSTR = w!("DesktopIconsHiddenByApp");
+const EXPLORER_TOGGLE_DESKTOP_ICONS: usize = 0x7402;
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const TRAY_ID: u32 = 1;
 const FIRST_HOTKEY_ID: i32 = 1;
@@ -91,6 +94,7 @@ pub(crate) enum Event {
     Deactivated,
     OpenSettings,
     Refresh,
+    ToggleDesktopIcons,
 }
 
 struct HostState {
@@ -100,6 +104,7 @@ struct HostState {
     taskbar_created: u32,
     tray_v4: bool,
     english: bool,
+    hide_desktop_icons: bool,
     hotkey: Option<(i32, Hotkey)>,
     send: fn(Event),
 }
@@ -286,6 +291,7 @@ impl Host {
                     taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                     tray_v4: false,
                     english: false,
+                    hide_desktop_icons: false,
                     hotkey,
                     send,
                 });
@@ -301,6 +307,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        restore_windows_desktop_icons_if_hidden_by_app();
         if let Some(state) = HOST.with_borrow_mut(Option::take) {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TRAY_RETRY_TIMER);
@@ -324,6 +331,14 @@ pub(crate) fn set_tray_language(english: bool) {
     HOST.with_borrow_mut(|state| {
         if let Some(state) = state {
             state.english = english;
+        }
+    });
+}
+
+pub(crate) fn set_tray_desktop_icons_hidden(hidden: bool) {
+    HOST.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.hide_desktop_icons = hidden;
         }
     });
 }
@@ -447,7 +462,12 @@ fn install_tray_icon() {
     });
 }
 
-fn tray_menu(hwnd: HWND, hotkey_available: bool, english: bool) -> Option<Event> {
+fn tray_menu(
+    hwnd: HWND,
+    hotkey_available: bool,
+    english: bool,
+    hide_desktop_icons: bool,
+) -> Option<Event> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let _ = AppendMenuW(
@@ -481,6 +501,21 @@ fn tray_menu(hwnd: HWND, hotkey_available: bool, english: bool) -> Option<Event>
                 w!("Refresh")
             } else {
                 w!("รีเฟรช")
+            },
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING
+                | if hide_desktop_icons {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            5,
+            if english {
+                w!("Hide Windows desktop icons")
+            } else {
+                w!("ซ่อนไอคอนหน้าจอ Windows")
             },
         );
         let _ = AppendMenuW(
@@ -523,6 +558,7 @@ fn tray_menu(hwnd: HWND, hotkey_available: bool, english: bool) -> Option<Event>
             2 => Some(Event::Quit),
             3 => Some(Event::Refresh),
             4 => Some(Event::OpenSettings),
+            5 => Some(Event::ToggleDesktopIcons),
             _ => None,
         }
     }
@@ -541,12 +577,22 @@ unsafe extern "system" fn window_proc(
                 s.taskbar_created,
                 s.tray_v4,
                 s.english,
+                s.hide_desktop_icons,
                 s.hotkey.map(|(id, _)| id),
                 s.send,
             )
         })
     });
-    if let Some((reopen_message, taskbar_created, tray_v4, english, hotkey_id, send)) = state {
+    if let Some((
+        reopen_message,
+        taskbar_created,
+        tray_v4,
+        english,
+        hide_desktop_icons,
+        hotkey_id,
+        send,
+    )) = state
+    {
         let event = match message {
             WM_HOTKEY if hotkey_id.is_some_and(|id| wparam.0 == id as usize) => Some(Event::Toggle),
             WM_TIMER if wparam.0 == TRAY_RETRY_TIMER => {
@@ -554,11 +600,14 @@ unsafe extern "system" fn window_proc(
                 None
             }
             WM_CLOSE => Some(Event::Quit),
-            WM_ENDSESSION if wparam.0 != 0 => Some(Event::Quit),
+            WM_ENDSESSION if wparam.0 != 0 => {
+                restore_windows_desktop_icons_if_hidden_by_app();
+                Some(Event::Quit)
+            }
             TRAY_MESSAGE => match ((lparam.0 as u32) & 0xffff, tray_v4) {
                 (NIN_SELECT | TRAY_KEY_SELECT, true) | (WM_LBUTTONUP, false) => Some(Event::Toggle),
                 (WM_CONTEXTMENU, true) | (WM_RBUTTONUP, false) => {
-                    tray_menu(hwnd, hotkey_id.is_some(), english)
+                    tray_menu(hwnd, hotkey_id.is_some(), english, hide_desktop_icons)
                 }
                 _ => None,
             },
@@ -893,6 +942,193 @@ pub(crate) fn start_with_windows_enabled() -> bool {
         )
     };
     status == ERROR_SUCCESS && value_type == REG_SZ && size > 2
+}
+
+fn read_hidden_icons_marker() -> bool {
+    let mut key = HKEY::default();
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, APP_REG_SUBKEY, None, KEY_READ, &mut key) };
+    if status != ERROR_SUCCESS {
+        return false;
+    }
+    let _guard = RegKeyGuard(key);
+    let mut value_type = REG_VALUE_TYPE(0);
+    let mut data = [0u8; 4];
+    let mut size = data.len() as u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            HIDDEN_ICONS_MARKER_VALUE,
+            None,
+            Some(&mut value_type),
+            Some(data.as_mut_ptr()),
+            Some(&mut size),
+        )
+    };
+    status == ERROR_SUCCESS && value_type == REG_DWORD && size == 4 && u32::from_le_bytes(data) == 1
+}
+
+fn write_hidden_icons_marker() -> bool {
+    let mut key = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            APP_REG_SUBKEY,
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return false;
+    }
+    let _guard = RegKeyGuard(key);
+    let bytes = 1u32.to_le_bytes();
+    unsafe {
+        RegSetValueExW(
+            key,
+            HIDDEN_ICONS_MARKER_VALUE,
+            None,
+            REG_DWORD,
+            Some(&bytes),
+        ) == ERROR_SUCCESS
+    }
+}
+
+fn delete_hidden_icons_marker() {
+    let mut key = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            APP_REG_SUBKEY,
+            None,
+            KEY_SET_VALUE,
+            &mut key,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return;
+    }
+    let _guard = RegKeyGuard(key);
+    unsafe {
+        let _ = RegDeleteValueW(key, HIDDEN_ICONS_MARKER_VALUE);
+    }
+}
+
+fn defview_and_listview_in(parent: HWND) -> Option<(HWND, HWND)> {
+    if parent.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let defview =
+            FindWindowExW(Some(parent), None, w!("SHELLDLL_DefView"), PCWSTR::null()).ok()?;
+        if defview.0.is_null() {
+            return None;
+        }
+        let listview =
+            FindWindowExW(Some(defview), None, w!("SysListView32"), PCWSTR::null()).ok()?;
+        (!listview.0.is_null()).then_some((defview, listview))
+    }
+}
+
+fn find_desktop_defview_and_listview() -> Option<(HWND, HWND)> {
+    unsafe {
+        if let Some(found) = defview_and_listview_in(GetShellWindow()) {
+            return Some(found);
+        }
+        if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null())
+            && let Some(found) = defview_and_listview_in(progman)
+        {
+            return Some(found);
+        }
+
+        struct WorkerSearch {
+            result: Option<(HWND, HWND)>,
+        }
+
+        unsafe extern "system" fn enum_worker_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let search = unsafe { &mut *(lparam.0 as *mut WorkerSearch) };
+            let mut class_name = [0u16; 32];
+            let len = unsafe { GetClassNameW(hwnd, &mut class_name) } as usize;
+            const WORKER_W: [u16; 7] = [
+                b'W' as u16,
+                b'o' as u16,
+                b'r' as u16,
+                b'k' as u16,
+                b'e' as u16,
+                b'r' as u16,
+                b'W' as u16,
+            ];
+            if len == WORKER_W.len()
+                && class_name[..len] == WORKER_W
+                && let Some(found) = defview_and_listview_in(hwnd)
+            {
+                search.result = Some(found);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+
+        let mut search = WorkerSearch { result: None };
+        let _ = EnumWindows(
+            Some(enum_worker_windows),
+            LPARAM(&mut search as *mut WorkerSearch as isize),
+        );
+        search.result
+    }
+}
+
+pub(crate) fn set_windows_desktop_icons_hidden(hide: bool) -> bool {
+    if !hide {
+        restore_windows_desktop_icons_if_hidden_by_app();
+        return true;
+    }
+    let Some((defview, listview)) = find_desktop_defview_and_listview() else {
+        return false;
+    };
+    let visible = unsafe { IsWindowVisible(listview).as_bool() };
+    if visible {
+        unsafe {
+            let _ = SendMessageW(
+                defview,
+                WM_COMMAND,
+                Some(WPARAM(EXPLORER_TOGGLE_DESKTOP_ICONS)),
+                Some(LPARAM(0)),
+            );
+        }
+        let now_hidden = !unsafe { IsWindowVisible(listview).as_bool() };
+        if now_hidden {
+            let _ = write_hidden_icons_marker();
+        }
+        now_hidden
+    } else {
+        // Already hidden before our toggle: keep any existing marker as-is without claiming ownership.
+        true
+    }
+}
+
+pub(crate) fn restore_windows_desktop_icons_if_hidden_by_app() {
+    if !read_hidden_icons_marker() {
+        return;
+    }
+    let Some((defview, listview)) = find_desktop_defview_and_listview() else {
+        return;
+    };
+    if !unsafe { IsWindowVisible(listview).as_bool() } {
+        unsafe {
+            let _ = SendMessageW(
+                defview,
+                WM_COMMAND,
+                Some(WPARAM(EXPLORER_TOGGLE_DESKTOP_ICONS)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+    delete_hidden_icons_marker();
 }
 
 fn open_clipboard_with_retry() -> Option<ClipboardGuard> {
@@ -1281,5 +1517,22 @@ pub(crate) fn startup_error(detail: &str) {
             w!("Rust Space"),
             MB_OK | MB_ICONERROR,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "requires Explorer in the current Windows session"]
+    fn locates_explorer_desktop_defview_and_listview() {
+        let shell_window = unsafe { super::GetShellWindow() };
+        if shell_window.0.is_null() {
+            assert!(super::find_desktop_defview_and_listview().is_none());
+            return;
+        }
+        let (defview, listview) = super::find_desktop_defview_and_listview()
+            .expect("locate Explorer SHELLDLL_DefView and SysListView32");
+        assert!(!defview.0.is_null());
+        assert!(!listview.0.is_null());
     }
 }

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::FileTypeExt;
@@ -10,7 +11,8 @@ use std::time::UNIX_EPOCH;
 
 use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, Limits};
 use windows::Win32::Foundation::{
-    E_FAIL, E_OUTOFMEMORY, E_UNEXPECTED, ERROR_CANCELLED, HANDLE, HWND, SIZE,
+    E_FAIL, E_OUTOFMEMORY, E_UNEXPECTED, ERROR_CANCELLED, HANDLE, HWND, LPARAM, LRESULT, POINT,
+    SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -20,27 +22,33 @@ use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
+    CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX,
     CSIDL_DESKTOP, FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, IEnumIDList, IFolderView, ILCombine,
-    IPersistFolder2, IShellBrowser, IShellFolder, IShellItem, IShellItemImageFactory,
-    IShellWindows, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS,
-    SHCreateItemFromIDList, SHELLEXECUTEINFOW, SHEmptyRecycleBinW, SHFILEOPSTRUCTW,
-    SHFileOperationW, SHGetDesktopFolder, SHGetNameFromIDList, SHOpenFolderAndSelectItems,
-    SID_STopLevelBrowser, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
-    SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_CROPTOSQUARE, SIIGBF_ICONONLY,
-    SIIGBF_THUMBNAILONLY, SVGIO_ALLVIEW, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW,
-    ShellWindows,
+    FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, IContextMenu, IContextMenu2, IContextMenu3,
+    IEnumIDList, IFolderView, ILCombine, IPersistFolder2, IShellBrowser, IShellFolder, IShellItem,
+    IShellItemImageFactory, IShellWindows, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST,
+    SEE_MASK_UNICODE, SHBindToParent, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHCreateItemFromIDList,
+    SHELLEXECUTEINFOW, SHEmptyRecycleBinW, SHFILEOPSTRUCTW, SHFileOperationW, SHGetDesktopFolder,
+    SHGetNameFromIDList, SHOpenFolderAndSelectItems, SID_STopLevelBrowser, SIGDN,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_CROPTOSQUARE, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY, SVGIO_ALLVIEW, SWC_DESKTOP,
+    SWFO_NEEDDISPATCH, ShellExecuteExW, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, QS_ALLINPUT, SW_SHOWNORMAL, TranslateMessage,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
+    GetCursorPos, HMENU, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, UnregisterClassW,
+    WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{Error, HRESULT, Interface, PCWSTR, Result};
+use windows::core::{Error, HRESULT, Interface, PCSTR, PCWSTR, Result, w};
 
 use crate::catalog::FileMeta;
 use crate::icon_treatment::{
@@ -109,6 +117,12 @@ pub(crate) enum Command {
     EmptyRecycleBin {
         request: u64,
     },
+    ShowNativeContextMenu {
+        generation: u64,
+        index: usize,
+        extended: bool,
+        request: u64,
+    },
 }
 
 pub(crate) enum Event {
@@ -129,6 +143,11 @@ pub(crate) enum Event {
     },
     Mutated {
         request: u64,
+        result: std::result::Result<(), String>,
+    },
+    NativeMenuFinished {
+        request: u64,
+        invoked: bool,
         result: std::result::Result<(), String>,
     },
 }
@@ -298,6 +317,26 @@ pub(crate) fn start(send_event: impl Fn(Event) + Send + 'static) -> std::io::Res
                         let result = empty_recycle_bin();
                         send_event(Event::Mutated { request, result });
                     }
+                    Ok(Command::ShowNativeContextMenu {
+                        generation: revision,
+                        index,
+                        extended,
+                        request,
+                    }) => {
+                        let (invoked, result) =
+                            match current_entry(&ids, generation, revision, index) {
+                                Some(item) => match show_native_context_menu(&item.id, extended) {
+                                    Ok(invoked) => (invoked, Ok(())),
+                                    Err(error) => (false, Err(error.to_string())),
+                                },
+                                None => (false, Err("Desktop changed".to_owned())),
+                            };
+                        send_event(Event::NativeMenuFinished {
+                            request,
+                            invoked,
+                            result,
+                        });
+                    }
                     Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break,
                     Err(TryRecvError::Empty) => {
                         if let Some(request) = pending.pop_front() {
@@ -408,7 +447,14 @@ struct Entry {
 }
 
 fn read_desktop() -> Result<Vec<Entry>> {
-    read_desktop_from_explorer().or_else(|_| read_desktop_from_shell_folder())
+    match read_desktop_from_explorer() {
+        Ok(entries) if !entries.is_empty() => Ok(entries),
+        Ok(empty) => match read_desktop_from_shell_folder() {
+            Ok(fallback) if !fallback.is_empty() => Ok(fallback),
+            _ => Ok(empty),
+        },
+        Err(_) => read_desktop_from_shell_folder(),
+    }
 }
 
 fn read_desktop_from_explorer() -> Result<Vec<Entry>> {
@@ -783,6 +829,179 @@ fn empty_recycle_bin() -> std::result::Result<(), String> {
             Ok(())
         }
         Err(error) => Err(error.to_string()),
+    }
+}
+
+const NATIVE_MENU_CLASS: PCWSTR = w!("RustSpaceNativeContextMenuHost");
+
+#[derive(Clone)]
+enum ActiveContextMenu {
+    Menu3(IContextMenu3),
+    Menu2(IContextMenu2),
+}
+
+thread_local! {
+    static ACTIVE_CONTEXT_MENU: RefCell<Option<ActiveContextMenu>> = const { RefCell::new(None) };
+}
+
+struct ActiveMenuGuard;
+
+impl Drop for ActiveMenuGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONTEXT_MENU.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+struct PopupMenuGuard(HMENU);
+
+impl Drop for PopupMenuGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.0);
+        }
+    }
+}
+
+struct NativeMenuWindow {
+    hwnd: HWND,
+}
+
+impl NativeMenuWindow {
+    fn create() -> Result<Self> {
+        unsafe {
+            let instance = GetModuleHandleW(None)?.into();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(native_menu_wnd_proc),
+                hInstance: instance,
+                lpszClassName: NATIVE_MENU_CLASS,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                NATIVE_MENU_CLASS,
+                w!("Rust Space Context Menu"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            Ok(Self { hwnd })
+        }
+    }
+}
+
+impl Drop for NativeMenuWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            if let Ok(instance) = GetModuleHandleW(None) {
+                let _ = UnregisterClassW(NATIVE_MENU_CLASS, Some(instance.into()));
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn native_menu_wnd_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if matches!(
+        message,
+        WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
+    ) {
+        let active = ACTIVE_CONTEXT_MENU.with_borrow(|slot| slot.clone());
+        match active {
+            Some(ActiveContextMenu::Menu3(cm3)) => {
+                let mut result = LRESULT(0);
+                if unsafe { cm3.HandleMenuMsg2(message, wparam, lparam, Some(&mut result)) }.is_ok()
+                {
+                    return result;
+                }
+            }
+            Some(ActiveContextMenu::Menu2(cm2))
+                if message != WM_MENUCHAR
+                    && unsafe { cm2.HandleMenuMsg(message, wparam, lparam) }.is_ok() =>
+            {
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+fn show_native_context_menu(pidl: &Pidl, extended: bool) -> Result<bool> {
+    unsafe {
+        let menu_window = NativeMenuWindow::create()?;
+        let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        let parent: IShellFolder = SHBindToParent(pidl.as_ptr(), Some(&mut child_pidl))?;
+        if child_pidl.is_null() {
+            return Err(Error::from_hresult(E_FAIL));
+        }
+        let child_slice = [child_pidl as *const ITEMIDLIST];
+        let cm: IContextMenu = parent.GetUIObjectOf(menu_window.hwnd, &child_slice, None)?;
+
+        let hmenu = PopupMenuGuard(CreatePopupMenu()?);
+        let flags = CMF_NORMAL | CMF_EXPLORE | if extended { CMF_EXTENDEDVERBS } else { 0 };
+        cm.QueryContextMenu(hmenu.0, 0, 1, 0x7fff, flags).ok()?;
+
+        let active_menu = if let Ok(cm3) = cm.cast::<IContextMenu3>() {
+            Some(ActiveContextMenu::Menu3(cm3))
+        } else if let Ok(cm2) = cm.cast::<IContextMenu2>() {
+            Some(ActiveContextMenu::Menu2(cm2))
+        } else {
+            None
+        };
+        ACTIVE_CONTEXT_MENU.with_borrow_mut(|slot| *slot = active_menu);
+        let active_guard = ActiveMenuGuard;
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(menu_window.hwnd);
+        let cmd = TrackPopupMenuEx(
+            hmenu.0,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+            pt.x,
+            pt.y,
+            menu_window.hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(menu_window.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+
+        // Clear the thread-local COM pointer BEFORE invoking or destroying the menu/window.
+        drop(active_guard);
+
+        let invoked = if cmd.0 > 0 {
+            let offset = (cmd.0 as u32 - 1) as usize;
+            let info = CMINVOKECOMMANDINFOEX {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                lpVerb: PCSTR(offset as *const u8),
+                lpVerbW: PCWSTR(offset as *const u16),
+                nShow: SW_SHOWNORMAL.0,
+                ptInvoke: pt,
+                ..Default::default()
+            };
+            match cm.InvokeCommand((&info as *const CMINVOKECOMMANDINFOEX).cast()) {
+                Ok(()) => true,
+                Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+
+        drop(hmenu);
+        drop(menu_window);
+        Ok(invoked)
     }
 }
 
@@ -1328,6 +1547,42 @@ mod tests {
             if let Some(reduced) = &icon.reduced_rgba {
                 assert_eq!(reduced.len(), icon.rgba.len());
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Explorer in the current Windows session"]
+    fn native_context_menu_populates_shell_items_for_desktop_entry() {
+        use windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount;
+
+        let _apartment = super::Apartment::initialize().expect("initialize Shell COM");
+        let entries = super::read_desktop().expect("enumerate Desktop entries");
+        let first = entries.first().expect("expected at least one Desktop item");
+        unsafe {
+            let menu_window = super::NativeMenuWindow::create().expect("create menu host window");
+            let mut child_pidl: *mut super::ITEMIDLIST = std::ptr::null_mut();
+            let parent: super::IShellFolder =
+                super::SHBindToParent(first.id.as_ptr(), Some(&mut child_pidl))
+                    .expect("bind to parent folder");
+            assert!(!child_pidl.is_null());
+            let child_slice = [child_pidl as *const super::ITEMIDLIST];
+            let cm: super::IContextMenu = parent
+                .GetUIObjectOf(menu_window.hwnd, &child_slice, None)
+                .expect("get IContextMenu");
+            let hmenu = super::PopupMenuGuard(super::CreatePopupMenu().expect("create popup menu"));
+            cm.QueryContextMenu(
+                hmenu.0,
+                0,
+                1,
+                0x7fff,
+                super::CMF_NORMAL | super::CMF_EXPLORE,
+            )
+            .ok()
+            .expect("populate context menu");
+            assert!(
+                GetMenuItemCount(Some(hmenu.0)) > 0,
+                "expected Windows Shell context menu to contain items"
+            );
         }
     }
 }
