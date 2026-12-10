@@ -1,3 +1,4 @@
+import { ControlIcon, Icons } from "./artwork.slint";
 import { Action, CategoryRow, Palette, ScrollThumb, Typography } from "./controls.slint";
 
 export struct CategoryTile {
@@ -17,129 +18,249 @@ export component CategoryEditor inherits Rectangle {
     in property <[string]> glyphs;
     callback submit(string, bool, string, int, int);
     callback cancel();
+    callback clear-error();
 
     private property <bool> manual: true;
     private property <bool> organization-open;
     private property <int> color-choice;
     private property <int> glyph-choice;
-    private property <length> glyph-bottom: 186px + ceil(glyphs.length / 6) * 32px;
+    private property <[color]> colors: [#b099f5, #90d6b8, #ffb38e, #9dc7ff, #f0aacf, #f9d380, #bec8d9, #b6d58d];
+    private property <color> category-color: colors[color-choice];
+    private property <[string]> methods: [tr("จัดเอง", "Manual"), tr("ตามนามสกุลไฟล์", "By file extension")];
+    private property <bool> stacked: form.width < 365px;
+    private property <int> columns: form.width < 300px ? 4 : 6;
     pure function tr(th: string, en: string) -> string { return english ? en : th; }
 
+    function create-category() {
+        root.submit(name-input.text, root.manual, suffix.text, root.color-choice, root.glyph-choice);
+    }
+
     background: palette.panel;
-    border-radius: 20px;
+    border-radius: 24px;
+
+    Rectangle {
+        x: 22px; y: 19px; width: 42px; height: 42px;
+        background: root.category-color.transparentize(0.82);
+        border-radius: 12px;
+        animate background { duration: root.motion ? 130ms : 0ms; easing: ease-out; }
+        Text {
+            width: parent.width; height: parent.height;
+            text: root.glyphs[root.glyph-choice]; color: root.category-color;
+            font-family: "Segoe UI Symbol"; font-size: 20px;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+    Text {
+        x: 76px; y: 19px; width: max(1px, parent.width - 142px); height: 42px;
+        text: root.tr("เพิ่มหมวด", "Add category"); color: root.palette.ink;
+        font-size: 23px * Typography.scale; font-weight: 690;
+        vertical-alignment: center; overflow: elide;
+    }
+    Action {
+        x: parent.width - 60px; y: 21px; width: 38px; height: 38px;
+        drawing: Icons.close; icon-size: 16px;
+        description: root.tr("ปิดหน้าสร้างหมวด", "Close add category");
+        quiet: true; palette: root.palette; motion: root.motion;
+        clicked => { root.cancel(); }
+    }
 
     form := Flickable {
-        x: 18px; y: 18px; width: parent.width - 43px; height: max(1px, parent.height - 83px);
+        x: 22px; y: 77px; width: max(1px, parent.width - 49px);
+        height: max(1px, parent.height - self.y - 70px - (root.error == "" ? 0px : 27px));
         content-width: self.width;
-        content-height: max(self.height, root.glyph-bottom + (root.manual ? 50px : 100px) + (root.organization-open ? 74px : 0px));
+        content-height: max(self.height, glyph-picker.y + glyph-picker.height + 4px);
         interactive: true;
 
-        Text {
-            text: root.tr("เพิ่มหมวด", "Add category"); color: root.palette.ink;
-            font-size: 23px * Typography.scale; font-weight: 690;
-        }
-        Rectangle {
-            y: 44px; width: parent.width; height: 42px;
-            background: root.palette.control; border-radius: 8px;
-            border-width: name-input.has-focus ? 1px : 0px; border-color: root.palette.accent;
+        name-field := Rectangle {
+            x: 0px; y: 0px; width: root.stacked ? parent.width : (parent.width - 12px) * 0.55;
+            height: 68px;
             Text {
-                x: 10px; width: parent.width - 20px; height: parent.height;
-                visible: name-input.text == "";
+                x: 0px; y: 0px; width: parent.width; height: 22px;
                 text: root.tr("ชื่อหมวด", "Category name");
-                color: root.palette.muted; vertical-alignment: center; font-size: 15px * Typography.scale;
+                color: root.palette.muted; font-size: 13px * Typography.scale;
+                font-weight: 620; vertical-alignment: center; overflow: elide;
             }
-            name-input := TextInput {
-                x: 10px; width: parent.width - 20px; height: parent.height;
-                single-line: true; vertical-alignment: center; color: root.palette.ink;
-                accessible-label: root.tr("ชื่อหมวด", "Category name"); font-size: 15px * Typography.scale;
-                accepted => { root.submit(name-input.text, root.manual, suffix.text, root.color-choice, root.glyph-choice); }
+            Rectangle {
+                x: 0px; y: 26px; width: parent.width; height: 42px;
+                background: root.palette.control; border-radius: 10px;
+                border-width: name-input.has-focus ? 1px : 0px;
+                border-color: root.palette.accent.transparentize(0.3);
+                Text {
+                    x: 12px; y: 0px; width: parent.width - 24px; height: parent.height;
+                    visible: name-input.text == "";
+                    text: root.tr("เช่น งานโปรเจกต์", "e.g. Projects");
+                    color: root.palette.muted; vertical-alignment: center;
+                    font-size: 14px * Typography.scale; overflow: elide;
+                }
+                name-input := TextInput {
+                    x: 12px; y: 0px; width: parent.width - 24px; height: parent.height;
+                    single-line: true; vertical-alignment: center; color: root.palette.ink;
+                    accessible-label: root.tr("ชื่อหมวด", "Category name");
+                    font-size: 14px * Typography.scale;
+                    edited => { root.clear-error(); }
+                    accepted => { root.create-category(); }
+                }
             }
         }
 
-        Text { y: 98px; text: root.tr("สีหมวด", "Category color"); color: root.palette.muted; font-size: 13px * Typography.scale; }
-        for color[index] in [#b099f5,#90d6b8,#ffb38e,#9dc7ff,#f0aacf,#f9d380,#bec8d9,#b6d58d] : Rectangle {
-            x: index * (parent.width / 8); y: 120px; width: max(22px,parent.width / 8 - 5px); height: 32px;
-            border-radius: 8px; background: root.palette.sidebar;
-            border-width: root.color-choice == index ? 1px : 0px; border-color: root.palette.accent;
-            Rectangle {
-                x: (parent.width - self.width) / 2; y: 8px; width: 16px; height: 16px; border-radius: 4px;
-                background: color;
+        method-field := Rectangle {
+            x: root.stacked ? 0px : name-field.width + 12px;
+            y: root.stacked ? name-field.height + 12px : 0px;
+            width: parent.width - self.x; height: root.organization-open ? 151px : 68px;
+            Text {
+                x: 0px; y: 0px; width: parent.width; height: 22px;
+                text: root.tr("วิธีจัดหมวด", "Organization");
+                color: root.palette.muted; font-size: 13px * Typography.scale;
+                font-weight: 620; vertical-alignment: center; overflow: elide;
             }
             Action {
-                width: parent.width; height: parent.height; quiet: true;
-                palette: root.palette; motion: root.motion;
-                description: root.tr("สีหมวด ", "Category color ") + (index + 1);
-                clicked => { root.color-choice = index; }
+                x: 0px; y: 26px; width: parent.width; height: 42px;
+                text: root.methods[root.manual ? 0 : 1];
+                description: root.tr("วิธีจัดหมวด", "Organization") + " · " + self.text;
+                trailing-icon: Icons.chevron;
+                trailing-rotation: root.organization-open ? 180deg : 0deg;
+                motion: root.motion; palette: root.palette;
+                active: root.organization-open; align-start: true; label-size: 13;
+                clicked => { root.organization-open = !root.organization-open; }
+            }
+            if root.organization-open : Rectangle {
+                x: 0px; y: 74px; width: parent.width; height: 77px;
+                border-radius: 11px; background: root.palette.sidebar;
+                for title[index] in root.methods : Action {
+                    x: 4px; y: 4px + index * 35px; width: parent.width - 8px; height: 33px;
+                    text: title; active: root.manual == (index == 0);
+                    trailing-icon: self.active ? Icons.check : "";
+                    palette: root.palette; motion: root.motion; quiet: true;
+                    align-start: true; label-size: 13;
+                    clicked => {
+                        root.manual = index == 0;
+                        root.organization-open = false;
+                        root.clear-error();
+                        if (!root.manual) { suffix.focus(); }
+                    }
+                }
             }
         }
 
-        Text { y: 164px; text: root.tr("ไอคอน", "Icon"); color: root.palette.muted; font-size: 13px * Typography.scale; }
-        for glyph[index] in root.glyphs : Action {
-            x: mod(index, 6) * parent.width / 6; y: 186px + floor(index / 6) * 32px;
-            width: max(20px, parent.width / 6 - 5px); height: 28px;
-            text: glyph; symbol-font: true; active: root.glyph-choice == index;
-            palette: root.palette; motion: root.motion;
-            description: root.tr("ไอคอนหมวด ", "Category icon ") + (index + 1);
-            clicked => { root.glyph-choice = index; }
-        }
-
-        Action {
-            y: root.glyph-bottom + 5px; width: parent.width; height: 34px;
-            text: (root.manual ? root.tr("จัดเอง", "Manual") : root.tr("ตามนามสกุล", "By file extension")) + "  ▾";
-            active: root.organization-open;
-            description: root.tr("วิธีจัดหมวด", "Organization method");
-            palette: root.palette; motion: root.motion;
-            clicked => { root.organization-open = !root.organization-open; }
-        }
-        if root.organization-open : Rectangle {
-            y: root.glyph-bottom + 43px; width: parent.width; height: 69px;
-            border-radius: 8px; background: root.palette.sidebar;
-            for title[index] in [root.tr("จัดเอง", "Manual"), root.tr("ตามนามสกุล", "By file extension")] : Action {
-                x: 3px; y: 3px + index * 32px; width: parent.width - 6px; height: 29px;
-                text: title; active: root.manual == (index == 0);
-                palette: root.palette; motion: root.motion; quiet: true;
-                clicked => { root.manual = index == 0; root.organization-open = false; }
-            }
-        }
-
-        Rectangle {
-            visible: !root.manual; y: root.glyph-bottom + 50px + (root.organization-open ? 74px : 0px);
-            width: parent.width; height: 37px;
-            background: root.palette.control; border-radius: 7px;
+        extension-field := Rectangle {
+            visible: !root.manual;
+            x: 0px; y: method-field.y + method-field.height + 12px;
+            width: parent.width; height: root.manual ? 0px : 64px;
             Text {
-                x: 10px; width: parent.width - 20px; height: parent.height;
-                visible: suffix.text == "";
-                text: root.tr("นามสกุล เช่น pdf", "Extension, e.g. pdf"); color: root.palette.muted;
-                vertical-alignment: center; font-size: 14px * Typography.scale;
+                x: 0px; y: 0px; width: parent.width; height: 22px;
+                text: root.tr("นามสกุลไฟล์", "File extension");
+                color: root.palette.muted; font-size: 13px * Typography.scale;
+                font-weight: 620; vertical-alignment: center; overflow: elide;
             }
-            suffix := TextInput {
-                x: 10px; width: parent.width - 20px; height: parent.height;
-                single-line: true; vertical-alignment: center; font-size: 14px * Typography.scale; color: root.palette.ink;
-                accessible-label: root.tr("นามสกุลไฟล์", "File extension");
-                accepted => { root.submit(name-input.text, root.manual, suffix.text, root.color-choice, root.glyph-choice); }
+            Rectangle {
+                x: 0px; y: 26px; width: parent.width; height: 38px;
+                border-radius: 10px; background: root.palette.control;
+                border-width: suffix.has-focus ? 1px : 0px;
+                border-color: root.palette.accent.transparentize(0.3);
+                Text {
+                    x: 12px; y: 0px; width: parent.width - 24px; height: parent.height;
+                    visible: suffix.text == "";
+                    text: root.tr("เช่น pdf", "e.g. pdf");
+                    color: root.palette.muted; vertical-alignment: center;
+                    font-size: 14px * Typography.scale; overflow: elide;
+                }
+                suffix := TextInput {
+                    x: 12px; y: 0px; width: parent.width - 24px; height: parent.height;
+                    single-line: true; vertical-alignment: center; color: root.palette.ink;
+                    accessible-label: root.tr("นามสกุลไฟล์", "File extension");
+                    font-size: 14px * Typography.scale;
+                    edited => { root.clear-error(); }
+                    accepted => { root.create-category(); }
+                }
+            }
+        }
+
+        color-picker := Rectangle {
+            x: 0px; y: extension-field.y + extension-field.height + (root.manual ? 3px : 15px);
+            width: parent.width; height: 62px;
+            Text {
+                x: 0px; y: 0px; width: parent.width; height: 22px;
+                text: root.tr("สีหมวด", "Category color");
+                color: root.palette.muted; font-size: 13px * Typography.scale;
+                font-weight: 620; vertical-alignment: center; overflow: elide;
+            }
+            Rectangle {
+                x: 0px; y: 26px; width: parent.width; height: 36px;
+                background: root.palette.sidebar; border-radius: 10px;
+                for color[index] in root.colors : Rectangle {
+                    x: 4px + index * self.width; y: 2px;
+                    width: (parent.width - 8px) / root.colors.length; height: parent.height - 4px;
+                    Action {
+                        x: 1px; y: 0px; width: max(1px, parent.width - 2px); height: parent.height;
+                        quiet: true; active: root.color-choice == index;
+                        palette: root.palette; motion: root.motion;
+                        description: root.tr("สีหมวด ", "Category color ") + (index + 1);
+                        clicked => { root.color-choice = index; }
+                    }
+                    Rectangle {
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                        width: 20px; height: 20px; border-radius: 10px;
+                        background: color;
+                    }
+                    if root.color-choice == index : ControlIcon {
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                        width: 15px; height: 15px; drawing: Icons.check; ink: #231a33;
+                    }
+                }
+            }
+        }
+
+        glyph-picker := Rectangle {
+            x: 0px; y: color-picker.y + color-picker.height + 15px; width: parent.width;
+            height: 38px + ceil(root.glyphs.length / root.columns) * 39px;
+            Text {
+                x: 0px; y: 0px; width: parent.width; height: 22px;
+                text: root.tr("ไอคอนหมวด", "Category icon");
+                color: root.palette.muted; font-size: 13px * Typography.scale;
+                font-weight: 620; vertical-alignment: center; overflow: elide;
+            }
+            Rectangle {
+                x: 0px; y: 26px; width: parent.width; height: parent.height - self.y;
+                border-radius: 12px; background: root.palette.sidebar;
+                for glyph[index] in root.glyphs : Rectangle {
+                    private property <length> pitch: (parent.width - 12px + 5px) / root.columns;
+                    x: 6px + mod(index, root.columns) * pitch;
+                    y: 6px + floor(index / root.columns) * 39px;
+                    width: max(1px, pitch - 5px); height: 34px;
+                    Action {
+                        x: 0px; y: 0px; width: parent.width; height: parent.height;
+                        text: glyph; symbol-font: true; label-size: 16;
+                        quiet: true; active: root.glyph-choice == index;
+                        trailing-icon: self.active ? Icons.check : "";
+                        palette: root.palette; motion: root.motion;
+                        description: root.tr("ไอคอนหมวด ", "Category icon ") + (index + 1);
+                        clicked => { root.glyph-choice = index; }
+                    }
+                }
             }
         }
     }
 
     ScrollThumb {
-        x: parent.width - 19px; y: form.y; height: form.height;
+        x: parent.width - 21px; y: form.y; height: form.height;
         palette: root.palette; content-height: form.content-height; visible-height: form.height;
         content-y <=> form.content-y;
     }
     Text {
-        x: 18px; y: parent.height - 72px; width: parent.width - 36px; height: 18px;
+        x: 22px; y: parent.height - 91px; width: max(1px, parent.width - 44px); height: 24px;
         text: root.error; visible: root.error != "";
-        color: root.palette.error; font-size: 12px * Typography.scale; overflow: elide;
+        color: root.palette.error; font-size: 12px * Typography.scale;
+        vertical-alignment: center; overflow: elide;
     }
     Action {
-        x: parent.width - 179px; y: parent.height - 49px; width: 70px; height: 34px;
-        text: root.tr("ยกเลิก", "Cancel"); quiet: true; palette: root.palette; motion: root.motion;
+        x: parent.width - 219px; y: parent.height - 57px; width: 81px; height: 40px;
+        text: root.tr("ยกเลิก", "Cancel"); palette: root.palette; motion: root.motion;
         clicked => { root.cancel(); }
     }
     Action {
-        x: parent.width - 100px; y: parent.height - 49px; width: 83px; height: 34px;
+        x: parent.width - 130px; y: parent.height - 57px; width: 108px; height: 40px;
         text: root.tr("สร้างหมวด", "Create"); primary: true; palette: root.palette; motion: root.motion;
-        clicked => { root.submit(name-input.text, root.manual, suffix.text, root.color-choice, root.glyph-choice); }
+        clicked => { root.create-category(); }
     }
 }
 

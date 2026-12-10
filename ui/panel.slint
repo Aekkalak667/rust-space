@@ -563,13 +563,15 @@ export component Panel inherits Window {
                     }
                 }
                 if root.dialog == 2 : CategoryEditor {
-                    width: min(474px,max(1px,parent.width - 20px)); height: min(433px,max(1px,parent.height - 20px));
+                    width: min(532px, max(1px, parent.width - 20px));
+                    height: min(588px, max(1px, parent.height - 20px));
                     x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
                     palette: root.palette; motion: root.animations; english: root.english;
                     glyphs: root.category-glyphs;
                     error: root.dialog-error;
                     submit(name, manual, extension, color, glyph) => { root.create-category(name, manual, extension, color, glyph); }
                     cancel => { root.close-dialog(); }
+                    clear-error => { root.clear-dialog-error(); }
                 }
                 if root.dialog == 3 : AssignSheet {
                     width: min(470px,max(1px,parent.width - 20px)); height: min(348px,max(1px,parent.height - 20px));

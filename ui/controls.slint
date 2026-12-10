@@ -29,6 +29,8 @@ export component Action inherits Rectangle {
     in property <bool> motion: true;
     in property <int> label-size: 14;
     in property <string> drawing;
+    in property <string> trailing-icon;
+    in property <angle> trailing-rotation: 0deg;
     in property <length> icon-size: 18px;
     in property <bool> align-start;
     in property <bool> symbol-font;
@@ -65,7 +67,7 @@ export component Action inherits Rectangle {
             ink: root.active ? root.palette.accent : root.palette.ink;
         }
         if root.text != "" : Text {
-            width: max(1px, parent.width - self.x - 5px);
+            width: max(1px, parent.width - self.x - (root.trailing-icon != "" && root.align-start ? 32px : 5px));
             x: root.drawing != "" ? 37px : root.align-start ? 12px : 5px;
             height: parent.height;
             text: root.text;
@@ -76,6 +78,15 @@ export component Action inherits Rectangle {
             horizontal-alignment: root.align-start || root.drawing != "" ? left : center;
             vertical-alignment: center;
             overflow: elide;
+        }
+        if root.trailing-icon != "" && (!root.symbol-font || root.width >= 43px) : ControlIcon {
+            x: parent.width - (root.symbol-font ? 17px : 29px);
+            y: root.symbol-font ? 4px : (parent.height - self.height) / 2;
+            width: root.symbol-font ? 11px : 17px; height: self.width;
+            drawing: root.trailing-icon;
+            ink: root.active ? root.palette.accent : root.palette.muted;
+            transform-rotation: root.trailing-rotation;
+            animate transform-rotation { duration: root.motion ? 135ms : 0ms; easing: ease-out; }
         }
         hit := TouchArea {
             enabled: root.enabled;
