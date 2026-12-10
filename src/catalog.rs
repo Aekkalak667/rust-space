@@ -297,6 +297,14 @@ impl FileMeta {
                     }) % 6;
                     (TileKind::Folder, swatch as i32, "")
                 }
+                (_, false, extension) if PICTURE_EXTENSIONS.contains(&extension) => {
+                    let label = match extension {
+                        "jpeg" => "JPG",
+                        "tiff" => "TIF",
+                        _ => extension,
+                    };
+                    (TileKind::Picture, 1, label)
+                }
                 (_, false, extension @ ("zip" | "zipx" | "cab")) => {
                     (TileKind::Archive, 4, extension)
                 }
@@ -312,7 +320,6 @@ impl FileMeta {
                 (_, false, extension) => {
                     let (swatch, label) = match extension {
                         "pdf" => (5, "PDF"),
-                        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" => (1, extension),
                         "xlsx" | "xls" | "csv" => (
                             2,
                             if extension == "xlsx" {
@@ -498,6 +505,38 @@ mod tests {
             assert_eq!(tile.badge, badge);
         }
         let folder = FileMeta::new("Backup.zip".into(), None, Some("Backup.zip"), true, 0, 0);
+        assert_eq!(folder.tile().kind, TileKind::Folder);
+    }
+
+    #[test]
+    fn picture_extensions_get_picture_tiles_and_normalized_badges() {
+        for (path, badge) in [
+            ("IMG_2476.webp", "WEBP"),
+            ("photo.jpg", "JPG"),
+            ("pic.JPEG", "JPG"),
+            ("icon.png", "PNG"),
+            ("shot.heic", "HEIC"),
+            ("anim.gif", "GIF"),
+            ("raw.bmp", "BMP"),
+            ("scan.tif", "TIF"),
+            ("scan.TIFF", "TIF"),
+            ("hero.avif", "AVIF"),
+            ("vector.svg", "SVG"),
+        ] {
+            let tile = FileMeta::new("Picture".into(), None, Some(path), false, 0, 0).tile();
+            assert_eq!(tile.kind, TileKind::Picture, "expected Picture for {path}");
+            assert_eq!(tile.swatch, 1);
+            assert_eq!(tile.badge, badge);
+        }
+
+        let folder = FileMeta::new(
+            "photos.jpg".into(),
+            None,
+            Some("C:\\Desktop\\photos.jpg"),
+            true,
+            0,
+            0,
+        );
         assert_eq!(folder.tile().kind, TileKind::Folder);
     }
 

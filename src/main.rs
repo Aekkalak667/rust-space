@@ -26,7 +26,7 @@ use slint::{
 };
 
 use catalog::{ALL, Category, Entry, ExtensionRule, FIRST_CUSTOM, FileMeta, PALETTE};
-use desktop::{Command, Event, ShellSender};
+use desktop::{Command, Event, IconRequest, ShellSender};
 use hotkey::Hotkey;
 use panel_model::{Move, Visibility, move_selection};
 use preferences::{LocalWallpaper, Preferences, WindowSize};
@@ -47,7 +47,7 @@ thread_local! {
     static APPLICATION: RefCell<Weak<Application>> = const { RefCell::new(Weak::new()) };
 }
 
-type IconCacheKey = (String, i32);
+type IconCacheKey = (String, i32, bool);
 
 struct CachedIcon {
     original: Image,
@@ -150,6 +150,7 @@ struct Session {
     deleting: Option<u64>,
     icon_cache: IconCache,
     icon_edge: i32,
+    thumbnail_edge: i32,
 }
 
 #[derive(Default)]
@@ -268,10 +269,20 @@ fn is_icon_reduced(reduced_icons: &BTreeSet<String>, identity: &str) -> bool {
     reduced_icons.contains(&key) || reduced_icons.contains(identity)
 }
 
+fn entry_uses_thumbnail(kind: TileKind, prefer_shell: bool) -> bool {
+    !prefer_shell && kind == TileKind::Picture
+}
+
+fn entry_needs_icon(kind: TileKind, prefer_shell: bool) -> bool {
+    prefer_shell || matches!(kind, TileKind::Shell | TileKind::Picture)
+}
+
 fn clear_evicted_entries(
     entries: &mut [Entry],
     evicted: &[IconCacheKey],
-    current_edge: i32,
+    icon_edge: i32,
+    thumbnail_edge: i32,
+    prefer_shell: bool,
     keep_index: Option<usize>,
 ) -> Vec<usize> {
     if evicted.is_empty() {
@@ -286,9 +297,19 @@ fn clear_evicted_entries(
             continue;
         };
         let key = catalog::identity_key(identity);
+        let is_thumbnail = entry_uses_thumbnail(entry.tile.kind, prefer_shell);
+        let expected_edge = if is_thumbnail {
+            thumbnail_edge
+        } else {
+            icon_edge
+        };
         if evicted
             .iter()
-            .any(|(evicted_key, evicted_edge)| *evicted_edge == current_edge && *evicted_key == key)
+            .any(|(evicted_key, evicted_edge, evicted_thumbnail)| {
+                *evicted_thumbnail == is_thumbnail
+                    && *evicted_edge == expected_edge
+                    && *evicted_key == key
+            })
         {
             entry.tile.icon = Image::default();
             entry.original_icon = Image::default();
@@ -456,6 +477,12 @@ impl Application {
             .clamp(48.0, 128.0) as i32
     }
 
+    fn thumbnail_edge(&self) -> i32 {
+        (56.0 * self.panel.window().scale_factor())
+            .ceil()
+            .clamp(96.0, 144.0) as i32
+    }
+
     fn update_rendered_entry(&self, entry_index: usize) {
         let session = self.session.borrow();
         let rendered_slice = &session.visible[session.rendered.clone()];
@@ -469,12 +496,15 @@ impl Application {
     }
 
     fn inspect_icon(&self, row: i32) {
+        let prefer_shell = self.panel.get_icon_style() == 1;
         let session = self.session.borrow();
         let Some(entry) = usize::try_from(row)
             .ok()
             .and_then(|row| session.visible.get(row))
             .and_then(|index| session.entries.get(*index))
-            .filter(|entry| entry.tile.has_icon)
+            .filter(|entry| {
+                entry.tile.has_icon && (prefer_shell || entry.tile.kind == TileKind::Shell)
+            })
         else {
             return;
         };
@@ -489,7 +519,7 @@ impl Application {
         };
         let adjusted = session
             .icon_cache
-            .peek(&(key.clone(), edge))
+            .peek(&(key.clone(), edge, false))
             .and_then(|cached| cached.reduced.clone())
             .or_else(|| icon_treatment::reduce_white_plate(&entry.original_icon));
         self.panel.set_inspector_name(entry.tile.name.clone());
@@ -521,6 +551,7 @@ impl Application {
                 preferences.reduced_icons.remove(&key);
             }
         }
+        let prefer_shell = self.panel.get_icon_style() == 1;
         let adjusted_icon = self.panel.get_adjusted_icon();
         let updates = {
             let mut session = self.session.borrow_mut();
@@ -529,9 +560,15 @@ impl Application {
             } else {
                 self.icon_edge()
             };
-            let evicted = session
-                .icon_cache
-                .set_reduced(&(key.clone(), edge), reduce.then(|| adjusted_icon.clone()));
+            let thumb_edge = if session.thumbnail_edge > 0 {
+                session.thumbnail_edge
+            } else {
+                self.thumbnail_edge()
+            };
+            let evicted = session.icon_cache.set_reduced(
+                &(key.clone(), edge, false),
+                reduce.then(|| adjusted_icon.clone()),
+            );
             let mut updated_index = None;
             if let Some((entry_index, entry)) =
                 session.entries.iter_mut().enumerate().find(|(_, entry)| {
@@ -542,6 +579,7 @@ impl Application {
                         .is_some_and(|id| catalog::identity_key(id) == key)
                 })
                 && entry.tile.has_icon
+                && !entry_uses_thumbnail(entry.tile.kind, prefer_shell)
             {
                 entry.tile.icon = if reduce {
                     adjusted_icon
@@ -550,8 +588,14 @@ impl Application {
                 };
                 updated_index = Some(entry_index);
             }
-            let evicted_indices =
-                clear_evicted_entries(&mut session.entries, &evicted, edge, updated_index);
+            let evicted_indices = clear_evicted_entries(
+                &mut session.entries,
+                &evicted,
+                edge,
+                thumb_edge,
+                prefer_shell,
+                updated_index,
+            );
             let rendered_slice = &session.visible[session.rendered.clone()];
             updated_index
                 .into_iter()
@@ -663,11 +707,12 @@ impl Application {
             return;
         }
         let size = WindowSize::from_index(draft.size);
-        let (resized, icon_style_changed, english_changed) = {
+        let (resized, icon_style_changed, prefer_shell_changed, english_changed) = {
             let mut preferences = self.preferences.borrow_mut();
             let resized = preferences.size != size;
             let icon_style = draft.icon_style.clamp(0, 2);
             let icon_style_changed = preferences.icon_style != icon_style;
+            let prefer_shell_changed = (preferences.icon_style == 1) != (icon_style == 1);
             let english_changed = preferences.english != draft.english;
             preferences.theme = Theme::from_index(draft.theme);
             preferences.size = size;
@@ -680,7 +725,12 @@ impl Application {
             preferences.text_scale = draft.text_scale.clamp(0, 2);
             preferences.icon_style = icon_style;
             preferences.artwork = artwork;
-            (resized, icon_style_changed, english_changed)
+            (
+                resized,
+                icon_style_changed,
+                prefer_shell_changed,
+                english_changed,
+            )
         };
         if english_changed {
             native::set_tray_language(draft.english);
@@ -694,6 +744,19 @@ impl Application {
                 self.panel.window(),
                 native::pointer_panel_rect(size.panel_dimensions()),
             );
+        }
+        if prefer_shell_changed {
+            let _ = self.shell.send(Command::PauseIcons);
+            let mut session = self.session.borrow_mut();
+            for entry in &mut session.entries {
+                if entry.tile.kind == TileKind::Picture {
+                    entry.tile.icon = Image::default();
+                    entry.original_icon = Image::default();
+                    entry.icon_border_removed = false;
+                    entry.tile.has_icon = false;
+                    entry.icon_requested = false;
+                }
+            }
         }
         if icon_style_changed {
             self.render_viewport(true, false);
@@ -1401,6 +1464,7 @@ impl Application {
 
     fn request_viewport_icons(&self) {
         let edge = self.icon_edge();
+        let thumb_edge = self.thumbnail_edge();
         let prefer_shell = self.panel.get_icon_style() == 1;
         let loading = self.panel.get_loading();
         let (generation, requests, rehydrated_updates) = {
@@ -1411,28 +1475,44 @@ impl Application {
             if session.icon_edge != edge {
                 session.icon_edge = edge;
             }
+            if session.thumbnail_edge != thumb_edge {
+                session.thumbnail_edge = thumb_edge;
+            }
             let preferences = self.preferences.borrow();
             let indices: Vec<usize> = session.visible[session.rendered.clone()].to_vec();
             let mut requests = Vec::new();
             let mut rehydrated = Vec::new();
             for (slot, index) in indices.into_iter().enumerate() {
+                let kind = session.entries[index].tile.kind;
+                if !entry_needs_icon(kind, prefer_shell) {
+                    continue;
+                }
+                let is_thumbnail = entry_uses_thumbnail(kind, prefer_shell);
+                let target_edge = if is_thumbnail { thumb_edge } else { edge };
                 let has_icon = session.entries[index].tile.has_icon;
                 let identity = session.entries[index].file.identity.clone();
                 if has_icon {
                     if let Some(id) = identity.as_deref() {
-                        session.icon_cache.touch(&(catalog::identity_key(id), edge));
+                        session.icon_cache.touch(&(
+                            catalog::identity_key(id),
+                            target_edge,
+                            is_thumbnail,
+                        ));
                     }
                     continue;
                 }
-                let needs_shell =
-                    prefer_shell || session.entries[index].tile.kind == TileKind::Shell;
-                if !needs_shell || session.entries[index].icon_requested {
+                if session.entries[index].icon_requested {
                     continue;
                 }
                 if let Some(id) = identity.as_deref() {
                     let key = catalog::identity_key(id);
-                    let should_reduce = is_icon_reduced(&preferences.reduced_icons, id);
-                    if let Some(cached) = session.icon_cache.get_and_touch(&(key, edge)) {
+                    let should_reduce =
+                        !is_thumbnail && is_icon_reduced(&preferences.reduced_icons, id);
+                    if let Some(cached) =
+                        session
+                            .icon_cache
+                            .get_and_touch(&(key, target_edge, is_thumbnail))
+                    {
                         let original = cached.original.clone();
                         let icon = if should_reduce {
                             cached.reduced.clone().unwrap_or_else(|| original.clone())
@@ -1452,10 +1532,20 @@ impl Application {
                         continue;
                     }
                     session.entries[index].icon_requested = true;
-                    requests.push((index, edge, should_reduce));
+                    requests.push(IconRequest {
+                        index,
+                        edge: target_edge,
+                        reduce_plate: should_reduce,
+                        thumbnail: is_thumbnail,
+                    });
                 } else {
                     session.entries[index].icon_requested = true;
-                    requests.push((index, edge, false));
+                    requests.push(IconRequest {
+                        index,
+                        edge: target_edge,
+                        reduce_plate: false,
+                        thumbnail: is_thumbnail,
+                    });
                 }
             }
             (session.generation, requests, rehydrated)
@@ -2083,12 +2173,15 @@ impl Application {
         match event {
             Event::Snapshot { generation, result } => {
                 let edge = self.icon_edge();
+                let thumb_edge = self.thumbnail_edge();
+                let prefer_shell = self.panel.get_icon_style() == 1;
                 let mut session = self.session.borrow_mut();
                 if generation != session.generation {
                     return;
                 }
                 let was_empty = session.entries.is_empty();
                 session.icon_edge = edge;
+                session.thumbnail_edge = thumb_edge;
                 match result {
                     Ok(files) => {
                         let preferences = self.preferences.borrow();
@@ -2098,12 +2191,19 @@ impl Application {
                             let mut original_icon = Image::default();
                             let mut icon_border_removed = false;
                             let mut icon_requested = false;
-                            if let Some(identity) = file.identity.as_deref() {
+                            if let Some(identity) = file.identity.as_deref()
+                                && entry_needs_icon(tile.kind, prefer_shell)
+                            {
                                 let key = catalog::identity_key(identity);
-                                if let Some(cached) = session.icon_cache.get_and_touch(&(key, edge))
-                                {
-                                    let should_reduce =
-                                        is_icon_reduced(&preferences.reduced_icons, identity);
+                                let is_thumbnail = entry_uses_thumbnail(tile.kind, prefer_shell);
+                                let cache_edge = if is_thumbnail { thumb_edge } else { edge };
+                                if let Some(cached) = session.icon_cache.get_and_touch(&(
+                                    key,
+                                    cache_edge,
+                                    is_thumbnail,
+                                )) {
+                                    let should_reduce = !is_thumbnail
+                                        && is_icon_reduced(&preferences.reduced_icons, identity);
                                     original_icon = cached.original.clone();
                                     icon_border_removed = cached.border_removed;
                                     tile.icon = if should_reduce {
@@ -2149,16 +2249,24 @@ impl Application {
             Event::Icon {
                 generation,
                 index,
+                edge,
+                thumbnail,
                 icon,
             } => {
+                let prefer_shell = self.panel.get_icon_style() == 1;
                 let mut session = self.session.borrow_mut();
                 if generation != session.generation || index >= session.entries.len() {
                     return;
                 }
-                let edge = if session.icon_edge > 0 {
+                let icon_edge = if session.icon_edge > 0 {
                     session.icon_edge
                 } else {
                     self.icon_edge()
+                };
+                let thumb_edge = if session.thumbnail_edge > 0 {
+                    session.thumbnail_edge
+                } else {
+                    self.thumbnail_edge()
                 };
                 let original_pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
                     &icon.rgba,
@@ -2181,17 +2289,21 @@ impl Application {
                     base_bytes
                 };
                 let identity = session.entries[index].file.identity.clone();
-                let should_reduce = identity.as_deref().is_some_and(|id| {
-                    is_icon_reduced(&self.preferences.borrow().reduced_icons, id)
-                });
-                let tile_icon = if should_reduce {
-                    reduced_icon
-                        .clone()
-                        .unwrap_or_else(|| original_icon.clone())
-                } else {
-                    original_icon.clone()
-                };
-                {
+                let matches_current_mode =
+                    entry_uses_thumbnail(session.entries[index].tile.kind, prefer_shell)
+                        == thumbnail;
+                if matches_current_mode {
+                    let should_reduce = !thumbnail
+                        && identity.as_deref().is_some_and(|id| {
+                            is_icon_reduced(&self.preferences.borrow().reduced_icons, id)
+                        });
+                    let tile_icon = if should_reduce {
+                        reduced_icon
+                            .clone()
+                            .unwrap_or_else(|| original_icon.clone())
+                    } else {
+                        original_icon.clone()
+                    };
                     let entry = &mut session.entries[index];
                     entry.original_icon = original_icon.clone();
                     entry.icon_border_removed = icon.border_removed;
@@ -2200,7 +2312,7 @@ impl Application {
                 }
                 let evicted_keys = if let Some(id) = identity.as_deref() {
                     session.icon_cache.insert(
-                        (catalog::identity_key(id), edge),
+                        (catalog::identity_key(id), edge, thumbnail),
                         CachedIcon {
                             original: original_icon,
                             reduced: reduced_icon,
@@ -2212,10 +2324,18 @@ impl Application {
                 } else {
                     Vec::new()
                 };
-                let evicted_indices =
-                    clear_evicted_entries(&mut session.entries, &evicted_keys, edge, Some(index));
+                let evicted_indices = clear_evicted_entries(
+                    &mut session.entries,
+                    &evicted_keys,
+                    icon_edge,
+                    thumb_edge,
+                    prefer_shell,
+                    matches_current_mode.then_some(index),
+                );
                 let rendered_slice = &session.visible[session.rendered.clone()];
-                let updates: Vec<_> = std::iter::once(index)
+                let updates: Vec<_> = matches_current_mode
+                    .then_some(index)
+                    .into_iter()
                     .chain(evicted_indices)
                     .filter_map(|entry_index| {
                         let slot = rendered_slice.iter().position(|&vis| vis == entry_index)?;
@@ -2371,9 +2491,10 @@ mod tests {
     #[test]
     fn icon_cache_accounts_single_vs_double_bytes_and_lru_evicts() {
         let mut cache = IconCache::default();
-        let k1 = ("a".to_owned(), 64);
-        let k2 = ("b".to_owned(), 64);
-        let k3 = ("c".to_owned(), 64);
+        let k1 = ("a".to_owned(), 64, false);
+        let k2 = ("b".to_owned(), 64, false);
+        let k3 = ("c".to_owned(), 96, true);
+        let k1_thumb = ("a".to_owned(), 64, true);
 
         assert!(
             cache
@@ -2384,6 +2505,9 @@ mod tests {
 
         assert!(cache.insert(k2.clone(), dummy_cached(100, true)).is_empty());
         assert_eq!(cache.bytes, 300);
+
+        // Picture thumbnails and shell icons for the same identity/edge do not collide.
+        assert!(cache.peek(&k1_thumb).is_none());
 
         // Touch k1 so k2 becomes the LRU candidate.
         assert!(cache.get_and_touch(&k1).is_some());

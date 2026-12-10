@@ -881,7 +881,7 @@ export component Panel inherits Window {
                                 root.tile-action(idx, "properties");
                             }
                         }
-                        if root.tile-menu-tile.has-icon : Action {
+                        if root.tile-menu-tile.has-icon && (root.icon-style == 1 || root.tile-menu-tile.kind == TileKind.shell) : Action {
                             height: 34px; label-size: 13; align-start: true;
                             text: root.tr("ปรับไอคอน", "Adjust icon"); drawing: Icons.appearance; icon-size: 16px;
                             quiet: true; palette: root.palette; motion: root.animations;

@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
 use std::os::windows::fs::FileTypeExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::time::UNIX_EPOCH;
 
+use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, Limits};
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, HANDLE, HWND, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -26,8 +28,8 @@ use windows::Win32::UI::Shell::{
     SHCreateItemFromIDList, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
     SHGetDesktopFolder, SHGetNameFromIDList, SHOpenFolderAndSelectItems, SID_STopLevelBrowser,
     SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SVGIO_ALLVIEW, SWC_DESKTOP, SWFO_NEEDDISPATCH,
-    ShellExecuteExW, ShellWindows,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_CROPTOSQUARE, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY, SVGIO_ALLVIEW,
+    SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
@@ -40,11 +42,24 @@ use crate::icon_treatment::{
     normalize_premultiplied_alpha, reduce_white_plate_rgba, remove_invalid_shell_border,
 };
 
+const MAX_THUMBNAIL_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_THUMBNAIL_DIM: u32 = 16_384;
+const MAX_THUMBNAIL_PIXELS: u64 = 33_554_432;
+const MAX_THUMBNAIL_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IconRequest {
+    pub(crate) index: usize,
+    pub(crate) edge: i32,
+    pub(crate) reduce_plate: bool,
+    pub(crate) thumbnail: bool,
+}
+
 pub(crate) enum Command {
     Refresh(u64),
     LoadIcons {
         generation: u64,
-        items: Vec<(usize, i32, bool)>,
+        items: Vec<IconRequest>,
     },
     PauseIcons,
     Shutdown,
@@ -79,6 +94,8 @@ pub(crate) enum Event {
     Icon {
         generation: u64,
         index: usize,
+        edge: i32,
+        thumbnail: bool,
         icon: IconPixels,
     },
     Opened {
@@ -132,8 +149,8 @@ pub(crate) fn start(send_event: impl Fn(Event) + Send + 'static) -> std::io::Res
         .spawn(move || {
             let apartment = Apartment::initialize();
             let mut generation = 0;
-            let mut ids: Vec<Pidl> = Vec::new();
-            let mut pending: VecDeque<(usize, i32, bool)> = VecDeque::new();
+            let mut ids: Vec<WorkerItem> = Vec::new();
+            let mut pending: VecDeque<IconRequest> = VecDeque::new();
             let mut icon_dc: Option<MemoryDc> = None;
             loop {
                 pump_messages();
@@ -149,7 +166,13 @@ pub(crate) fn start(send_event: impl Fn(Event) + Send + 'static) -> std::io::Res
                         .map(|entries| {
                             let (new_ids, data) = entries
                                 .into_iter()
-                                .map(|entry| (entry.id, entry.meta))
+                                .map(|entry| {
+                                    let item = WorkerItem {
+                                        id: entry.id,
+                                        path: entry.meta.path.clone(),
+                                    };
+                                    (item, entry.meta)
+                                })
                                 .unzip();
                             ids = new_ids;
                             data
@@ -178,8 +201,8 @@ pub(crate) fn start(send_event: impl Fn(Event) + Send + 'static) -> std::io::Res
                     }) => {
                         let result = current_entry(&ids, generation, revision, index)
                             .ok_or_else(|| "Desktop changed".to_owned())
-                            .and_then(|pidl| {
-                                open_entry(pidl, None).map_err(|error| error.to_string())
+                            .and_then(|item| {
+                                open_entry(&item.id, None).map_err(|error| error.to_string())
                             });
                         send_event(Event::Opened { request, result });
                     }
@@ -191,8 +214,8 @@ pub(crate) fn start(send_event: impl Fn(Event) + Send + 'static) -> std::io::Res
                     }) => {
                         let result = current_entry(&ids, generation, revision, index)
                             .ok_or_else(|| "Desktop changed".to_owned())
-                            .and_then(|pidl| {
-                                open_entry(pidl, Some(&verb)).map_err(|error| error.to_string())
+                            .and_then(|item| {
+                                open_entry(&item.id, Some(&verb)).map_err(|error| error.to_string())
                             });
                         send_event(Event::Opened { request, result });
                     }
@@ -203,7 +226,9 @@ pub(crate) fn start(send_event: impl Fn(Event) + Send + 'static) -> std::io::Res
                     }) => {
                         let result = current_entry(&ids, generation, revision, index)
                             .ok_or_else(|| "Desktop changed".to_owned())
-                            .and_then(|pidl| reveal_entry(pidl).map_err(|error| error.to_string()));
+                            .and_then(|item| {
+                                reveal_entry(&item.id).map_err(|error| error.to_string())
+                            });
                         send_event(Event::Opened { request, result });
                     }
                     Ok(Command::DeleteToRecycleBin {
@@ -213,19 +238,35 @@ pub(crate) fn start(send_event: impl Fn(Event) + Send + 'static) -> std::io::Res
                     }) => {
                         let result = current_entry(&ids, generation, revision, index)
                             .ok_or_else(|| "Desktop changed".to_owned())
-                            .and_then(delete_to_recycle_bin);
+                            .and_then(|item| delete_to_recycle_bin(&item.id));
                         send_event(Event::Deleted { request, result });
                     }
                     Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break,
                     Err(TryRecvError::Empty) => {
-                        if let Some((index, edge, reduce_plate)) = pending.pop_front() {
-                            if let Some(icon) = ids
-                                .get(index)
-                                .and_then(|id| read_icon(id, edge, reduce_plate, &mut icon_dc))
-                            {
+                        if let Some(request) = pending.pop_front() {
+                            let icon = ids.get(request.index).and_then(|item| {
+                                if request.thumbnail {
+                                    read_thumbnail(
+                                        &item.id,
+                                        item.path.as_deref(),
+                                        request.edge,
+                                        &mut icon_dc,
+                                    )
+                                } else {
+                                    read_icon(
+                                        &item.id,
+                                        request.edge,
+                                        request.reduce_plate,
+                                        &mut icon_dc,
+                                    )
+                                }
+                            });
+                            if let Some(icon) = icon {
                                 send_event(Event::Icon {
                                     generation,
-                                    index,
+                                    index: request.index,
+                                    edge: request.edge,
+                                    thumbnail: request.thumbnail,
                                     icon,
                                 });
                             }
@@ -297,6 +338,11 @@ impl Drop for Pidl {
     fn drop(&mut self) {
         unsafe { CoTaskMemFree(Some(self.as_ptr().cast())) };
     }
+}
+
+struct WorkerItem {
+    id: Pidl,
+    path: Option<String>,
 }
 
 struct Entry {
@@ -519,6 +565,211 @@ impl Drop for MemoryDc {
     }
 }
 
+unsafe fn extract_bitmap_rgba(
+    bitmap: &IconBitmap,
+    max_dim: i32,
+    dc_slot: &mut Option<MemoryDc>,
+) -> Option<image::RgbaImage> {
+    let mut dimensions = BITMAP::default();
+    let size = unsafe {
+        GetObjectW(
+            bitmap.0.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&mut dimensions as *mut BITMAP).cast()),
+        )
+    };
+    let (width, height) = (dimensions.bmWidth, dimensions.bmHeight);
+    if size == 0 || !(1..=max_dim).contains(&width) || !(1..=max_dim).contains(&height) {
+        return None;
+    }
+    if dc_slot.is_none() {
+        *dc_slot = MemoryDc::create();
+    }
+    let dc = dc_slot.as_ref()?;
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut rgba = vec![0; (width * height * 4) as usize];
+    if unsafe {
+        GetDIBits(
+            dc.0,
+            bitmap.0,
+            0,
+            height as u32,
+            Some(rgba.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        )
+    } != height
+    {
+        return None;
+    }
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    image::RgbaImage::from_raw(width as u32, height as u32, rgba)
+}
+
+fn normalize_thumbnail_alpha(pixels: &mut image::RgbaImage) {
+    if pixels.as_raw().chunks_exact(4).all(|pixel| pixel[3] == 0) {
+        for pixel in pixels.pixels_mut() {
+            pixel.0[3] = 255;
+        }
+    } else {
+        normalize_premultiplied_alpha(pixels);
+    }
+}
+
+fn premultiply_straight_alpha(pixels: &mut image::RgbaImage) {
+    for pixel in pixels.pixels_mut() {
+        let alpha = pixel.0[3];
+        if alpha == 255 {
+            continue;
+        }
+        if alpha == 0 {
+            pixel.0 = [0, 0, 0, 0];
+            continue;
+        }
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u16::from(*channel) * u16::from(alpha) + 127) / 255) as u8;
+        }
+    }
+}
+
+fn crop_and_resize_square(mut pixels: image::RgbaImage, edge: u32) -> image::RgbaImage {
+    let (width, height) = pixels.dimensions();
+    if width != height {
+        let side = width.min(height);
+        let x = (width - side) / 2;
+        let y = (height - side) / 2;
+        let cropped = image::imageops::crop_imm(&pixels, x, y, side, side);
+        pixels =
+            image::imageops::resize(&*cropped, edge, edge, image::imageops::FilterType::Triangle);
+        normalize_premultiplied_alpha(&mut pixels);
+    } else if width != edge {
+        pixels =
+            image::imageops::resize(&pixels, edge, edge, image::imageops::FilterType::Triangle);
+        normalize_premultiplied_alpha(&mut pixels);
+    }
+    pixels
+}
+
+fn read_shell_thumbnail(
+    id: &Pidl,
+    edge: i32,
+    dc_slot: &mut Option<MemoryDc>,
+) -> Option<IconPixels> {
+    let target_edge = edge.max(1) as u32;
+    unsafe {
+        let factory: IShellItemImageFactory = SHCreateItemFromIDList(id.as_ptr()).ok()?;
+        let bitmap = IconBitmap(
+            factory
+                .GetImage(
+                    SIZE { cx: edge, cy: edge },
+                    SIIGBF_THUMBNAILONLY | SIIGBF_CROPTOSQUARE | SIIGBF_BIGGERSIZEOK,
+                )
+                .ok()?,
+        );
+        let mut pixels = extract_bitmap_rgba(&bitmap, 512, dc_slot)?;
+        normalize_thumbnail_alpha(&mut pixels);
+        let pixels = crop_and_resize_square(pixels, target_edge);
+        if !pixels.pixels().any(|pixel| pixel.0[3] > 0) {
+            return None;
+        }
+        let width = pixels.width();
+        let height = pixels.height();
+        Some(IconPixels {
+            width,
+            height,
+            rgba: pixels.into_raw(),
+            reduced_rgba: None,
+            border_removed: false,
+        })
+    }
+}
+
+fn read_fallback_thumbnail(path: &Path, edge: i32) -> Option<IconPixels> {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)?;
+    if !matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp") {
+        return None;
+    }
+    if std::fs::metadata(path).ok()?.len() > MAX_THUMBNAIL_FILE_BYTES {
+        return None;
+    }
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_THUMBNAIL_DIM);
+    limits.max_image_height = Some(MAX_THUMBNAIL_DIM);
+    limits.max_alloc = Some(MAX_THUMBNAIL_DECODE_ALLOC);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0
+        || height == 0
+        || width > MAX_THUMBNAIL_DIM
+        || height > MAX_THUMBNAIL_DIM
+        || u64::from(width) * u64::from(height) > MAX_THUMBNAIL_PIXELS
+    {
+        return None;
+    }
+    let orientation = decoder.orientation().ok();
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
+    let (width, height) = image.dimensions();
+    let side = width.min(height);
+    if side == 0 {
+        return None;
+    }
+    let x = (width - side) / 2;
+    let y = (height - side) / 2;
+    let target_edge = edge.max(1) as u32;
+    let cropped = image::imageops::crop_imm(&image, x, y, side, side);
+    let mut pixels = image::imageops::resize(
+        &*cropped,
+        target_edge,
+        target_edge,
+        image::imageops::FilterType::Triangle,
+    );
+    premultiply_straight_alpha(&mut pixels);
+    normalize_premultiplied_alpha(&mut pixels);
+    if !pixels.pixels().any(|pixel| pixel.0[3] > 0) {
+        return None;
+    }
+    let width = pixels.width();
+    let height = pixels.height();
+    Some(IconPixels {
+        width,
+        height,
+        rgba: pixels.into_raw(),
+        reduced_rgba: None,
+        border_removed: false,
+    })
+}
+
+fn read_thumbnail(
+    id: &Pidl,
+    path: Option<&str>,
+    edge: i32,
+    dc_slot: &mut Option<MemoryDc>,
+) -> Option<IconPixels> {
+    read_shell_thumbnail(id, edge, dc_slot)
+        .or_else(|| path.and_then(|value| read_fallback_thumbnail(Path::new(value), edge)))
+}
+
 fn read_icon(
     id: &Pidl,
     edge: i32,
@@ -535,49 +786,8 @@ fn read_icon(
                 )
                 .ok()?,
         );
-        let mut dimensions = BITMAP::default();
-        let size = GetObjectW(
-            bitmap.0.into(),
-            std::mem::size_of::<BITMAP>() as i32,
-            Some((&mut dimensions as *mut BITMAP).cast()),
-        );
-        let (width, height) = (dimensions.bmWidth, dimensions.bmHeight);
-        if size == 0 || !(1..=256).contains(&width) || !(1..=256).contains(&height) {
-            return None;
-        }
-        if dc_slot.is_none() {
-            *dc_slot = MemoryDc::create();
-        }
-        let dc = dc_slot.as_ref()?;
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut rgba = vec![0; (width * height * 4) as usize];
-        if GetDIBits(
-            dc.0,
-            bitmap.0,
-            0,
-            height as u32,
-            Some(rgba.as_mut_ptr().cast()),
-            &mut info,
-            DIB_RGB_COLORS,
-        ) != height
-        {
-            return None;
-        }
-        for pixel in rgba.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-        let mut pixels = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
+        let mut pixels = extract_bitmap_rgba(&bitmap, 256, dc_slot)?;
+        let (width, height) = (pixels.width() as i32, pixels.height() as i32);
         let border_removed = remove_invalid_shell_border(&mut pixels);
         normalize_premultiplied_alpha(&mut pixels);
         if width.max(height) > edge {
@@ -668,6 +878,89 @@ mod tests {
             Some(&"new.txt")
         );
         assert_eq!(super::current_entry(&["new.txt"], 2, 2, 1), None);
+    }
+
+    #[test]
+    fn normalize_thumbnail_alpha_repairs_bgrx_zero_alpha_and_preserves_valid_alpha() {
+        let mut bgrx = image::RgbaImage::from_pixel(4, 4, image::Rgba([42, 128, 210, 0]));
+        super::normalize_thumbnail_alpha(&mut bgrx);
+        assert!(bgrx.pixels().all(|pixel| pixel.0 == [42, 128, 210, 255]));
+
+        let mut mixed = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0]));
+        mixed.put_pixel(1, 1, image::Rgba([200, 100, 50, 100]));
+        super::normalize_thumbnail_alpha(&mut mixed);
+        assert_eq!(mixed.get_pixel(0, 0).0, [0, 0, 0, 0]);
+        assert_eq!(mixed.get_pixel(1, 1).0, [100, 50, 25, 100]);
+    }
+
+    #[test]
+    fn fallback_thumbnail_crops_non_square_images_with_valid_premultiplied_alpha() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rust-space-thumb-fallback-{nonce}"));
+        fs::create_dir(&root).unwrap();
+
+        // 80x40 image: left/right 20px bands are red, center 40x40 square is green (with semi-transparent row for PNG/WebP).
+        let mut rgba = image::RgbaImage::new(80, 40);
+        for (x, y, pixel) in rgba.enumerate_pixels_mut() {
+            *pixel = if (20..60).contains(&x) {
+                if y == 0 {
+                    image::Rgba([40, 220, 80, 128])
+                } else {
+                    image::Rgba([40, 220, 80, 255])
+                }
+            } else {
+                image::Rgba([230, 30, 30, 255])
+            };
+        }
+        let rgb = image::DynamicImage::ImageRgba8(rgba.clone()).to_rgb8();
+
+        let png_path = root.join("sample.png");
+        let jpg_path = root.join("sample.jpg");
+        let webp_path = root.join("sample.webp");
+        let txt_path = root.join("notes.txt");
+        rgba.save(&png_path).unwrap();
+        rgb.save(&jpg_path).unwrap();
+        rgba.save(&webp_path).unwrap();
+        fs::write(&txt_path, b"not an image").unwrap();
+
+        for path in [&png_path, &jpg_path, &webp_path] {
+            let thumb = super::read_fallback_thumbnail(path, 96)
+                .unwrap_or_else(|| panic!("expected thumbnail for {}", path.display()));
+            assert_eq!(thumb.width, 96);
+            assert_eq!(thumb.height, 96);
+            assert_eq!(thumb.rgba.len(), 96 * 96 * 4);
+            assert!(thumb.reduced_rgba.is_none());
+            assert!(!thumb.border_removed);
+            assert!(
+                thumb
+                    .rgba
+                    .chunks_exact(4)
+                    .all(|pixel| pixel[..3].iter().all(|channel| *channel <= pixel[3])),
+                "expected valid premultiplied alpha for {}",
+                path.display()
+            );
+            // Center pixel must come from the center green region, not the cropped red edges.
+            let center = (48 * 96 + 48) * 4;
+            assert!(
+                thumb.rgba[center + 1] > 180 && thumb.rgba[center] < 90,
+                "expected center-cropped green pixel for {}, got {:?}",
+                path.display(),
+                &thumb.rgba[center..center + 4]
+            );
+        }
+        assert!(super::read_fallback_thumbnail(&txt_path, 96).is_none());
+
+        fs::remove_file(&png_path).unwrap();
+        fs::remove_file(&jpg_path).unwrap();
+        fs::remove_file(&webp_path).unwrap();
+        fs::remove_file(&txt_path).unwrap();
+        fs::remove_dir(&root).unwrap();
     }
 
     #[test]
