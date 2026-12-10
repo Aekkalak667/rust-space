@@ -358,6 +358,13 @@ impl Application {
         let preferences_path = Preferences::path();
         let mut preferences = Preferences::load(preferences_path.as_deref());
         preferences.start_with_windows = native::start_with_windows_enabled();
+        let installer_hide_applied =
+            if let Some(hide_desktop_icons) = native::consume_installer_hide_desktop_icons() {
+                preferences.hide_desktop_icons = hide_desktop_icons;
+                true
+            } else {
+                false
+            };
         preferences.reduced_icons = preferences
             .reduced_icons
             .iter()
@@ -401,6 +408,9 @@ impl Application {
             inspected_icon: RefCell::default(),
         });
         APPLICATION.with_borrow_mut(|current| *current = Rc::downgrade(&app));
+        if installer_hide_applied {
+            app.save_preferences();
+        }
         app.apply_preferences();
         app.sync_categories();
         app.sync_imported_wallpapers();

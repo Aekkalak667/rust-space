@@ -4,11 +4,13 @@ Rust Space เปิดไฟล์ โฟลเดอร์ ช็อตคั�
 
 ## เริ่มใช้งาน
 
-ติดตั้งจากโฟลเดอร์ที่เก็บ `RustSpace-x64.msi` ด้วยคำสั่งเดียวกันใน PowerShell และ CMD
+ดับเบิลคลิก `RustSpace-x64.msi` เพื่อเปิดหน้าต่างติดตั้งภาษาอังกฤษ (Setup Wizard) พร้อมตัวเลือกแนะนำที่ติ๊กไว้ให้ตั้งแต่เริ่มต้น ได้แก่ **Start Rust Space with Windows (Recommended)** และ **Hide Windows desktop icons while Rust Space is running (Recommended)** หรือติดตั้งแบบเงียบจาก PowerShell/CMD:
 
 ~~~text
 msiexec.exe /i "RustSpace-x64.msi" /qn /norestart
 ~~~
+
+สามารถปิดตัวเลือกเริ่มต้นระหว่างติดตั้งแบบเงียบได้ด้วยพารามิเตอร์ `START_WITH_WINDOWS=0` และ/หรือ `HIDE_DESKTOP_ICONS=0` (เช่น `msiexec.exe /i "RustSpace-x64.msi" START_WITH_WINDOWS=0 HIDE_DESKTOP_ICONS=0 /qn /norestart`)
 
 แพ็กเกจติดตั้งให้บัญชี Windows ปัจจุบันไว้ที่ `%LOCALAPPDATA%\Programs\RustSpace` และเพิ่มทางลัด Rust Space ใน Start Menu หากต้องการถอนติดตั้ง ใช้คำสั่ง `msiexec.exe /x "RustSpace-x64.msi" /qn /norestart`
 

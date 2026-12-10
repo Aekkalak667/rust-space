@@ -6,6 +6,11 @@
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Icon Id="RustSpaceIcon" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="RustSpaceIcon" />
+    <Property Id="START_WITH_WINDOWS" Value="1" Secure="yes" />
+    <Property Id="HIDE_DESKTOP_ICONS" Value="1" Secure="yes" />
+    <Property Id="LAUNCH_ON_EXIT" Value="1" Secure="yes" />
+    <Property Id="DefaultUIFont" Value="DlgFont8" />
+    <Property Id="ErrorDialog" Value="ErrorDlg" />
 
     <StandardDirectory Id="System64Folder" />
 
@@ -20,6 +25,29 @@
             <RemoveFolder Id="RemoveEmptyProgramsFolder" Directory="UserProgramsFolder" On="uninstall" />
             <RegistryValue Root="HKCU" Key="Software\Rust Space\Installer" Name="Files"
                            Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+
+          <Component Id="RustSpaceStartup" Guid="4e7f1b6c-9c3d-4b88-9b7a-2e8d6f4a1c01"
+                     Condition='START_WITH_WINDOWS = "1"'>
+            <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                           Name="RustSpace" Type="string"
+                           Value='"[INSTALLFOLDER]rust-space.exe" --background' KeyPath="yes" />
+          </Component>
+
+          <Component Id="RustSpaceHideIconsOn" Guid="8a3d5f1e-7b2c-4e91-a4d6-1c9e3b7f2a02"
+                     Condition='HIDE_DESKTOP_ICONS = "1"'>
+            <RegistryValue Id="HideIconsOptionOn" Root="HKCU" Key="Software\Rust Space\Installer"
+                           Name="HideIconsOn" Type="integer" Value="1" KeyPath="yes" />
+            <RegistryValue Id="PendingHideIconsOn" Root="HKCU" Key="Software\Rust Space\Installer"
+                           Name="PendingHideDesktopIcons" Type="integer" Value="1" />
+          </Component>
+
+          <Component Id="RustSpaceHideIconsOff" Guid="c2f9a4b7-3e6d-4a15-8c2e-5f1d9a6b3e03"
+                     Condition='NOT (HIDE_DESKTOP_ICONS = "1")'>
+            <RegistryValue Id="HideIconsOptionOff" Root="HKCU" Key="Software\Rust Space\Installer"
+                           Name="HideIconsOff" Type="integer" Value="1" KeyPath="yes" />
+            <RegistryValue Id="PendingHideIconsOff" Root="HKCU" Key="Software\Rust Space\Installer"
+                           Name="PendingHideDesktopIcons" Type="integer" Value="0" />
           </Component>
         </Directory>
       </Directory>
@@ -36,6 +64,23 @@
         </Component>
       </Directory>
     </StandardDirectory>
+
+    <!--
+      Normalize CLI overrides like START_WITH_WINDOWS=0 for interactive CheckBox controls,
+      which treat any non-empty MSI property value as checked.
+    -->
+    <SetProperty Id="START_WITH_WINDOWS" Value="" Sequence="ui" Before="WelcomeDlg"
+                 Condition='START_WITH_WINDOWS = "0"' />
+    <SetProperty Id="HIDE_DESKTOP_ICONS" Value="" Sequence="ui" Before="WelcomeDlg"
+                 Condition='HIDE_DESKTOP_ICONS = "0"' />
+    <SetProperty Id="LAUNCH_ON_EXIT" Value="" Sequence="ui" Before="WelcomeDlg"
+                 Condition='LAUNCH_ON_EXIT = "0"' />
+
+    <CustomAction Id="LaunchRustSpace"
+                  FileRef="RustSpaceExecutable"
+                  ExeCommand=""
+                  Impersonate="yes"
+                  Return="asyncNoWait" />
 
     <!--
       MSI's RemoveRegistry table (<RemoveRegistryValue>) runs on install/upgrade, not uninstall,
@@ -62,8 +107,232 @@
       <Custom Action="RemoveHiddenIconsMarker" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
     </InstallExecuteSequence>
 
+    <UI>
+      <TextStyle Id="DlgFont8" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="DlgTitleFont" FaceName="Segoe UI" Size="12" Bold="yes" />
+      <TextStyle Id="DlgSubtitleFont" FaceName="Segoe UI" Size="9" Bold="yes" />
+
+      <ProgressText Action="CostInitialize" Message="Computing space requirements..." />
+      <ProgressText Action="CostFinalize" Message="Finalizing installation layout..." />
+      <ProgressText Action="InstallValidate" Message="Validating installation..." />
+      <ProgressText Action="InstallFiles" Message="Copying Rust Space files..." />
+      <ProgressText Action="CreateShortcuts" Message="Creating Start Menu shortcut..." />
+      <ProgressText Action="WriteRegistryValues" Message="Saving setup preferences..." />
+      <ProgressText Action="RemoveShortcuts" Message="Removing Start Menu shortcut..." />
+      <ProgressText Action="RemoveRegistryValues" Message="Cleaning up registry entries..." />
+      <ProgressText Action="RemoveFiles" Message="Removing Rust Space files..." />
+      <ProgressText Action="PublishProduct" Message="Registering Rust Space..." />
+
+      <Dialog Id="WelcomeDlg" Width="370" Height="270" Title="Rust Space Setup">
+        <Control Id="BannerTitle" Type="Text" X="20" Y="10" Width="330" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="{\DlgTitleFont}Rust Space Setup" />
+        <Control Id="BannerSubtitle" Type="Text" X="20" Y="27" Width="330" Height="14" Transparent="yes" NoPrefix="yes"
+                 Text="Desktop workspace and launcher for Windows" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control Id="IntroText" Type="Text" X="20" Y="58" Width="330" Height="26" NoPrefix="yes"
+                 Text="Install Rust Space for your Windows account and choose your recommended setup options:" />
+
+        <Control Id="StartWithWindowsCheck" Type="CheckBox" X="24" Y="90" Width="326" Height="18"
+                 Property="START_WITH_WINDOWS" CheckBoxValue="1"
+                 Text="Start Rust Space with Windows (Recommended)" />
+        <Control Id="StartWithWindowsDesc" Type="Text" X="38" Y="108" Width="312" Height="16" NoPrefix="yes"
+                 Text="Runs quietly in the system tray when you sign in to Windows." />
+
+        <Control Id="HideDesktopIconsCheck" Type="CheckBox" X="24" Y="130" Width="326" Height="18"
+                 Property="HIDE_DESKTOP_ICONS" CheckBoxValue="1"
+                 Text="Hide Windows desktop icons while Rust Space is running (Recommended)" />
+        <Control Id="HideDesktopIconsNote" Type="Text" X="38" Y="148" Width="312" Height="28" NoPrefix="yes"
+                 Text="Your Windows desktop icons are automatically restored whenever you exit or uninstall Rust Space." />
+
+        <Control Id="InstallLocationLabel" Type="Text" X="20" Y="196" Width="330" Height="22" NoPrefix="yes"
+                 Text="Install location: %LOCALAPPDATA%\Programs\RustSpace" />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="InstallButton" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="Install">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="CancelButton" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="MaintenanceDlg" Width="370" Height="270" Title="Rust Space Setup">
+        <Control Id="BannerTitle" Type="Text" X="20" Y="10" Width="330" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="{\DlgTitleFont}Manage Rust Space" />
+        <Control Id="BannerSubtitle" Type="Text" X="20" Y="27" Width="330" Height="14" Transparent="yes" NoPrefix="yes"
+                 Text="Repair or uninstall your existing Rust Space installation" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control Id="IntroText" Type="Text" X="20" Y="60" Width="330" Height="30" NoPrefix="yes"
+                 Text="Rust Space is already installed for your Windows account. Choose an action below:" />
+
+        <Control Id="RepairButton" Type="PushButton" X="24" Y="102" Width="110" Height="20" Default="yes" Text="Repair">
+          <Publish Event="ReinstallMode" Value="omus" />
+          <Publish Event="Reinstall" Value="ALL" />
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="RepairDesc" Type="Text" X="144" Y="105" Width="206" Height="26" NoPrefix="yes"
+                 Text="Reinstall Rust Space files and Start Menu shortcut." />
+
+        <Control Id="UninstallButton" Type="PushButton" X="24" Y="142" Width="110" Height="20" Text="Uninstall">
+          <Publish Event="Remove" Value="ALL" />
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="UninstallDesc" Type="Text" X="144" Y="145" Width="206" Height="26" NoPrefix="yes"
+                 Text="Remove Rust Space from your Windows account." />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="CancelButton" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="ProgressDlg" Width="370" Height="270" Title="Rust Space Setup" Modeless="yes">
+        <Control Id="InstallTitle" Type="Text" X="20" Y="10" Width="330" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="{\DlgTitleFont}Installing Rust Space" HideCondition='REMOVE="ALL"' />
+        <Control Id="UninstallTitle" Type="Text" X="20" Y="10" Width="330" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="{\DlgTitleFont}Uninstalling Rust Space" HideCondition='NOT REMOVE="ALL"' />
+        <Control Id="BannerSubtitle" Type="Text" X="20" Y="27" Width="330" Height="14" Transparent="yes" NoPrefix="yes"
+                 Text="Please wait while Windows Installer updates Rust Space." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control Id="StatusLabel" Type="Text" X="20" Y="92" Width="330" Height="16" NoPrefix="yes"
+                 Text="Preparing setup...">
+          <Subscribe Event="ActionText" Attribute="Text" />
+        </Control>
+        <Control Id="ProgressBar" Type="ProgressBar" X="20" Y="114" Width="330" Height="12" ProgressBlocks="yes"
+                 Text="Progress done">
+          <Subscribe Event="SetProgress" Attribute="Progress" />
+        </Control>
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="CancelButton" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="ExitDlg" Width="370" Height="270" Title="Rust Space Setup">
+        <Control Id="InstallBannerTitle" Type="Text" X="20" Y="10" Width="330" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="{\DlgTitleFont}Rust Space is ready" HideCondition='REMOVE="ALL"' />
+        <Control Id="UninstallBannerTitle" Type="Text" X="20" Y="10" Width="330" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="{\DlgTitleFont}Rust Space uninstalled" HideCondition='NOT REMOVE="ALL"' />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control Id="InstallDoneText" Type="Text" X="20" Y="62" Width="330" Height="26" NoPrefix="yes"
+                 Text="Setup has finished installing Rust Space." HideCondition='REMOVE="ALL"' />
+        <Control Id="UninstallDoneText" Type="Text" X="20" Y="62" Width="330" Height="26" NoPrefix="yes"
+                 Text="Rust Space has been removed from your Windows account." HideCondition='NOT REMOVE="ALL"' />
+
+        <Control Id="LaunchCheck" Type="CheckBox" X="24" Y="100" Width="280" Height="18"
+                 Property="LAUNCH_ON_EXIT" CheckBoxValue="1" Text="Launch Rust Space now"
+                 HideCondition='REMOVE="ALL"' />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="FinishButton" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="DoAction" Value="LaunchRustSpace" Condition='LAUNCH_ON_EXIT = "1" AND NOT REMOVE="ALL"' />
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="CancelDlg" Width="260" Height="85" Title="Rust Space Setup" NoMinimize="yes">
+        <Control Id="Text" Type="Text" X="18" Y="16" Width="224" Height="30" NoPrefix="yes"
+                 Text="Are you sure you want to cancel Rust Space Setup?" />
+        <Control Id="Yes" Type="PushButton" X="132" Y="56" Width="56" Height="17" Text="Yes">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+        <Control Id="No" Type="PushButton" X="194" Y="56" Width="56" Height="17" Default="yes" Cancel="yes" Text="No">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="FilesInUse" Width="370" Height="270" Title="Rust Space Setup" KeepModeless="yes">
+        <Control Id="BannerTitle" Type="Text" X="20" Y="10" Width="330" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="{\DlgTitleFont}Files in Use" />
+        <Control Id="BannerSubtitle" Type="Text" X="20" Y="27" Width="330" Height="14" Transparent="yes" NoPrefix="yes"
+                 Text="Close running applications before continuing." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control Id="Description" Type="Text" X="20" Y="56" Width="330" Height="28" NoPrefix="yes"
+                 Text="The following applications are using files that need to be updated by Setup. Close them and click Retry to continue." />
+        <Control Id="List" Type="ListBox" X="20" Y="88" Width="330" Height="134" Property="FileInUseProcess" Sorted="yes" />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Retry" Type="PushButton" X="168" Y="243" Width="56" Height="17" Default="yes" Text="Retry">
+          <Publish Event="EndDialog" Value="Retry" />
+        </Control>
+        <Control Id="Ignore" Type="PushButton" X="236" Y="243" Width="56" Height="17" Text="Ignore">
+          <Publish Event="EndDialog" Value="Ignore" />
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Exit">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="ErrorDlg" Width="270" Height="105" Title="Rust Space Setup" ErrorDialog="yes" NoMinimize="yes">
+        <Control Id="ErrorText" Type="Text" X="18" Y="15" Width="234" Height="56" NoPrefix="yes" TabSkip="no" Text="Information text" />
+        <Control Id="Y" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Yes">
+          <Publish Event="EndDialog" Value="ErrorYes" />
+        </Control>
+        <Control Id="A" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="ErrorAbort" />
+        </Control>
+        <Control Id="C" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="ErrorCancel" />
+        </Control>
+        <Control Id="I" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Ignore">
+          <Publish Event="EndDialog" Value="ErrorIgnore" />
+        </Control>
+        <Control Id="O" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="OK">
+          <Publish Event="EndDialog" Value="ErrorOk" />
+        </Control>
+        <Control Id="R" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="Retry">
+          <Publish Event="EndDialog" Value="ErrorRetry" />
+        </Control>
+        <Control Id="N" Type="PushButton" X="100" Y="80" Width="56" Height="17" TabSkip="yes" Text="No">
+          <Publish Event="EndDialog" Value="ErrorNo" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="UserExit" Width="370" Height="270" Title="Rust Space Setup">
+        <Control Id="BannerTitle" Type="Text" X="20" Y="10" Width="330" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="{\DlgTitleFont}Setup canceled" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Description" Type="Text" X="20" Y="62" Width="330" Height="44" NoPrefix="yes"
+                 Text="Rust Space Setup was canceled before completion. Your system has not been modified. Run Setup again later to install Rust Space." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Finish" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="FatalError" Width="370" Height="270" Title="Rust Space Setup">
+        <Control Id="BannerTitle" Type="Text" X="20" Y="10" Width="330" Height="18" Transparent="yes" NoPrefix="yes"
+                 Text="{\DlgTitleFont}Setup ended prematurely" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Description" Type="Text" X="20" Y="62" Width="330" Height="44" NoPrefix="yes"
+                 Text="Rust Space Setup ended prematurely because of an error. Your system has not been modified. Run Setup again later to try installing Rust Space." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Finish" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <InstallUISequence>
+        <Show Dialog="FatalError" OnExit="error" />
+        <Show Dialog="UserExit" OnExit="cancel" />
+        <Show Dialog="ExitDlg" OnExit="success" />
+        <Show Dialog="WelcomeDlg" After="CostFinalize" Condition="NOT Installed" />
+        <Show Dialog="MaintenanceDlg" After="WelcomeDlg" Condition='Installed AND NOT RESUME AND NOT Preselected AND NOT REMOVE="ALL"' />
+        <Show Dialog="ProgressDlg" Before="ExecuteAction" />
+      </InstallUISequence>
+    </UI>
+
     <Feature Id="RustSpace" Title="Rust Space">
       <ComponentRef Id="RustSpaceFiles" />
+      <ComponentRef Id="RustSpaceStartup" />
+      <ComponentRef Id="RustSpaceHideIconsOn" />
+      <ComponentRef Id="RustSpaceHideIconsOff" />
       <ComponentRef Id="RustSpaceStartMenu" />
     </Feature>
   </Package>

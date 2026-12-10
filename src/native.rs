@@ -75,7 +75,9 @@ const REOPEN_MESSAGE_NAME: PCWSTR = w!("RustSpace.Reopen");
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("RustSpace");
 const APP_REG_SUBKEY: PCWSTR = w!("Software\\Rust Space");
+const INSTALLER_REG_SUBKEY: PCWSTR = w!("Software\\Rust Space\\Installer");
 const HIDDEN_ICONS_MARKER_VALUE: PCWSTR = w!("DesktopIconsHiddenByApp");
+const PENDING_HIDE_DESKTOP_ICONS_VALUE: PCWSTR = w!("PendingHideDesktopIcons");
 const EXPLORER_TOGGLE_DESKTOP_ICONS: usize = 0x7402;
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const TRAY_ID: u32 = 1;
@@ -973,6 +975,54 @@ pub(crate) fn start_with_windows_enabled() -> bool {
     status == ERROR_SUCCESS && value_type == REG_SZ && size > 2
 }
 
+fn parse_reg_dword_flag(value_type: REG_VALUE_TYPE, data: &[u8]) -> Option<bool> {
+    if value_type == REG_DWORD
+        && let Ok(bytes) = <[u8; 4]>::try_from(data)
+    {
+        Some(u32::from_le_bytes(bytes) != 0)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn consume_installer_hide_desktop_icons() -> Option<bool> {
+    let mut key = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            INSTALLER_REG_SUBKEY,
+            None,
+            KEY_READ | KEY_SET_VALUE,
+            &mut key,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let _guard = RegKeyGuard(key);
+    let mut value_type = REG_VALUE_TYPE(0);
+    let mut data = [0u8; 4];
+    let mut size = data.len() as u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            PENDING_HIDE_DESKTOP_ICONS_VALUE,
+            None,
+            Some(&mut value_type),
+            Some(data.as_mut_ptr()),
+            Some(&mut size),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let result = parse_reg_dword_flag(value_type, &data[..(size as usize).min(data.len())]);
+    unsafe {
+        let _ = RegDeleteValueW(key, PENDING_HIDE_DESKTOP_ICONS_VALUE);
+    }
+    result
+}
+
 fn read_hidden_icons_marker() -> bool {
     let mut key = HKEY::default();
     let status =
@@ -1555,6 +1605,29 @@ pub(crate) fn startup_error(detail: &str) {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::System::Registry::{REG_DWORD, REG_SZ};
+
+    #[test]
+    fn parse_reg_dword_flag_decodes_zero_and_nonzero_and_rejects_invalid_types() {
+        assert_eq!(
+            super::parse_reg_dword_flag(REG_DWORD, &0u32.to_le_bytes()),
+            Some(false)
+        );
+        assert_eq!(
+            super::parse_reg_dword_flag(REG_DWORD, &1u32.to_le_bytes()),
+            Some(true)
+        );
+        assert_eq!(
+            super::parse_reg_dword_flag(REG_DWORD, &42u32.to_le_bytes()),
+            Some(true)
+        );
+        assert_eq!(super::parse_reg_dword_flag(REG_DWORD, &[1, 0]), None);
+        assert_eq!(
+            super::parse_reg_dword_flag(REG_SZ, &1u32.to_le_bytes()),
+            None
+        );
+    }
+
     #[test]
     #[ignore = "requires Explorer in the current Windows session"]
     fn locates_explorer_desktop_defview_and_listview() {
