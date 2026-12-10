@@ -30,11 +30,11 @@ impl WindowSize {
         self as i32
     }
 
-    pub(crate) fn proportions(self) -> (i32, i32) {
+    pub(crate) fn panel_dimensions(self) -> (i32, i32) {
         match self {
-            Self::Compact => (68, 57),
-            Self::Standard => (81, 70),
-            Self::Wide => (92, 80),
+            Self::Compact => (880, 560),
+            Self::Standard => (1072, 680),
+            Self::Wide => (1256, 760),
         }
     }
 }
@@ -56,6 +56,8 @@ pub(crate) struct Preferences {
     pub(crate) motion: bool,
     pub(crate) hotkey: String,
     pub(crate) font: i32,
+    pub(crate) text_scale: i32,
+    pub(crate) icon_style: i32,
     pub(crate) artwork: i32,
     pub(crate) imported_wallpapers: Vec<LocalWallpaper>,
     pub(crate) reduced_icons: BTreeSet<String>,
@@ -73,6 +75,8 @@ impl Default for Preferences {
             motion: true,
             hotkey: Hotkey::default().to_string(),
             font: 0,
+            text_scale: 0,
+            icon_style: 0,
             artwork: -1,
             imported_wallpapers: Vec::new(),
             reduced_icons: BTreeSet::new(),

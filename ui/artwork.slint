@@ -1,0 +1,90 @@
+export enum TileKind { shell, folder, paper }
+
+export component FileArtwork inherits Rectangle {
+    in property <TileKind> kind;
+    in property <int> swatch;
+    in property <string> badge;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <bool> framed;
+    in property <color> frame-color;
+
+    private property <color> light: [#decafa, #b8dcfa, #b1ecd9, #ffd6b9, #fee4a4, #fbd0df][swatch];
+    private property <color> dark: [#ab8ee9, #80b5ef, #79c9b1, #f5ac87, #eac164, #ed9ab3][swatch];
+
+    if root.kind == TileKind.folder : Rectangle {
+        y: 0px; width: parent.width; height: 43px;
+        Path {
+            width: parent.width; height: parent.height; viewbox-width: 51; viewbox-height: 43;
+            fill: @linear-gradient(165deg, root.light, root.dark);
+            commands: "M 4 6 H 45 Q 51 6 51 13 V 34 Q 51 42 44 42 H 7 Q 0 42 0 35 V 12 Q 0 6 4 6 Z";
+        }
+        Path {
+            width: parent.width; height: parent.height; viewbox-width: 51; viewbox-height: 43;
+            fill: root.dark;
+            commands: "M 4 0 H 23 Q 26 0 28 4 L 29 6 Q 30 10 25 10 H 5 Q 2 10 1 6 L 0 4 Q -1 0 4 0 Z";
+        }
+    }
+
+    if root.kind == TileKind.paper || (root.kind == TileKind.shell && !root.has-icon) : Rectangle {
+        x: (parent.width - self.width) / 2; width: 42px; height: 49px;
+        Path {
+            width: parent.width; height: parent.height; viewbox-width: 42; viewbox-height: 49;
+            fill: @linear-gradient(145deg, #fcf8ff, #c6cce4);
+            commands: "M 5 0 H 28 L 42 13 V 44 Q 42 49 37 49 H 5 Q 0 49 0 44 V 5 Q 0 0 5 0 Z";
+        }
+        Path {
+            width: parent.width; height: parent.height; viewbox-width: 42; viewbox-height: 49;
+            fill: #aaacc9;
+            commands: "M 28 0 L 42 13 H 32 Q 28 13 28 9 Z";
+        }
+        if root.badge != "" : Rectangle {
+            x: 5px; y: 26px; width: parent.width - 10px; height: 16px;
+            border-radius: 4px; background: root.dark;
+            Text {
+                width: parent.width; height: parent.height;
+                text: root.badge; color: #20152a; font-size: 10px; font-weight: 800;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+    }
+
+    if root.kind == TileKind.shell && root.has-icon : Rectangle {
+        x: (parent.width - self.width) / 2; y: 2px;
+        width: 45px; height: 45px; border-radius: 12px;
+        background: root.framed ? root.frame-color : transparent;
+        Image {
+            x: (parent.width - self.width) / 2; y: self.x;
+            width: root.framed ? 34px : parent.width; height: self.width;
+            source: root.icon; image-fit: contain; accessible-role: none;
+        }
+    }
+}
+
+export global Icons {
+    out property <string> search: "M 16.2 10.1 A 6.1 6.1 0 1 1 4 10.1 A 6.1 6.1 0 1 1 16.2 10.1 M 14.5 14.5 L 20 20";
+    out property <string> settings: "M 9.5 3 L 14.5 3 L 15.2 6 L 17 7 L 20 6 L 22 10 L 19.7 12 L 19.7 13 L 22 15 L 20 19 L 17 18 L 15.2 19 L 14.5 22 L 9.5 22 L 8.8 19 L 7 18 L 4 19 L 2 15 L 4.3 13 L 4.3 12 L 2 10 L 4 6 L 7 7 L 8.8 6 Z M 15.2 12.5 A 3.2 3.2 0 1 0 8.8 12.5 A 3.2 3.2 0 1 0 15.2 12.5";
+    out property <string> close: "M 6 6 L 18 18 M 18 6 L 6 18";
+    out property <string> collapse: "M 6 4 H 18 Q 21 4 21 7 V 17 Q 21 20 18 20 H 6 Q 3 20 3 17 V 7 Q 3 4 6 4 Z M 9 4 V 20 M 16 8.5 L 12.5 12 L 16 15.5";
+    out property <string> expand: "M 6 4 H 18 Q 21 4 21 7 V 17 Q 21 20 18 20 H 6 Q 3 20 3 17 V 7 Q 3 4 6 4 Z M 9 4 V 20 M 12.5 8.5 L 16 12 L 12.5 15.5";
+    out property <string> plus: "M 12 5 V 19 M 5 12 H 19";
+    out property <string> general: "M 22 12 A 10 10 0 1 0 2 12 A 10 10 0 1 0 22 12 M 2 12 H 22 M 12 2 C 6 9 6 15 12 22 C 18 15 18 9 12 2";
+    out property <string> appearance: "M 12 2 L 14 9 L 22 12 L 14 14 L 12 22 L 9 14 L 2 12 L 9 9 Z";
+    out property <string> wallpaper: "M 5 3 H 19 Q 21 3 21 5 V 19 Q 21 21 19 21 H 5 Q 3 21 3 19 V 5 Q 3 3 5 3 Z M 3 17 L 9 11 L 13 15 L 16 12 L 21 17 M 17 7 H 17.5";
+    out property <string> window: "M 5 3 H 19 Q 21 3 21 5 V 19 Q 21 21 19 21 H 5 Q 3 21 3 19 V 5 Q 3 3 5 3 Z M 3 8 H 21";
+    out property <string> keys: "M 5 5 H 19 Q 22 5 22 8 V 16 Q 22 19 19 19 H 5 Q 2 19 2 16 V 8 Q 2 5 5 5 Z M 6 9 H 7 M 11.5 9 H 12.5 M 17 9 H 18 M 7 14.5 H 17";
+    out property <string> grid: "M 3 3 H 10 V 10 H 3 Z M 14 3 H 21 V 10 H 14 Z M 3 14 H 10 V 21 H 3 Z M 14 14 H 21 V 21 H 14 Z";
+    out property <string> document: "M 6 2 H 15 L 20 7 V 22 H 6 Z M 15 2 V 7 H 20 M 9 12 H 17 M 9 16 H 17";
+    out property <string> chevron: "M 6 9 L 12 15 L 18 9";
+}
+
+export component ControlIcon inherits Rectangle {
+    in property <string> drawing;
+    in property <color> ink;
+    accessible-role: none;
+    Path {
+        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        fill: transparent; stroke: root.ink; stroke-width: 1.65px;
+        commands: root.drawing;
+    }
+}

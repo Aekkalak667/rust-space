@@ -4,6 +4,7 @@ fn main() {
         "ui/controls.slint",
         "ui/settings.slint",
         "ui/categories.slint",
+        "ui/artwork.slint",
         "ui/fonts/Anuphan.ttf",
         "ui/assets/rust-space.png",
         "ui/assets/wallpapers",

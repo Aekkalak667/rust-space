@@ -22,8 +22,8 @@ use windows::Win32::UI::Shell::{
     IShellItemImageFactory, IShellWindows, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST,
     SEE_MASK_NOASYNC, SHCreateItemFromIDList, SHELLEXECUTEINFOW, SHGetNameFromIDList,
     SID_STopLevelBrowser, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
-    SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY, SVGIO_ALLVIEW, SWC_DESKTOP, SWFO_NEEDDISPATCH,
-    ShellExecuteExW, ShellWindows,
+    SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SVGIO_ALLVIEW, SWC_DESKTOP,
+    SWFO_NEEDDISPATCH, ShellExecuteExW, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
@@ -334,7 +334,10 @@ fn read_icon(id: &Pidl, edge: i32) -> Option<IconPixels> {
         let factory: IShellItemImageFactory = SHCreateItemFromIDList(id.as_ptr()).ok()?;
         let bitmap = IconBitmap(
             factory
-                .GetImage(SIZE { cx: edge, cy: edge }, SIIGBF_ICONONLY)
+                .GetImage(
+                    SIZE { cx: edge, cy: edge },
+                    SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+                )
                 .ok()?,
         );
         let mut dimensions = BITMAP::default();
@@ -381,7 +384,27 @@ fn read_icon(id: &Pidl, edge: i32) -> Option<IconPixels> {
             pixel.swap(0, 2);
             visible |= pixel[3] > 0;
         }
-        visible.then_some(IconPixels {
+        if !visible {
+            return None;
+        }
+        if width.max(height) > edge {
+            let ratio = f64::from(edge) / f64::from(width.max(height));
+            let target_width = (f64::from(width) * ratio).round().max(1.0) as u32;
+            let target_height = (f64::from(height) * ratio).round().max(1.0) as u32;
+            let original = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
+            let resized = image::imageops::resize(
+                &original,
+                target_width,
+                target_height,
+                image::imageops::FilterType::Lanczos3,
+            );
+            return Some(IconPixels {
+                width: target_width,
+                height: target_height,
+                rgba: resized.into_raw(),
+            });
+        }
+        Some(IconPixels {
             width: width as u32,
             height: height as u32,
             rgba,

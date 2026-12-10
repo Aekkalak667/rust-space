@@ -162,19 +162,7 @@ impl Application {
         self.panel
             .on_preview_theme(|index| with_app(|app| app.preview_theme(Theme::from_index(index))));
         self.panel
-            .on_save_preferences(|theme, size, english, motion, shortcut, font, artwork| {
-                with_app(|app| {
-                    app.change_preferences(
-                        Theme::from_index(theme),
-                        WindowSize::from_index(size),
-                        english,
-                        motion,
-                        shortcut.as_str(),
-                        font,
-                        artwork,
-                    )
-                });
-            });
+            .on_save_preferences(|draft| with_app(|app| app.change_preferences(draft)));
         self.panel
             .on_create_category(|name, manual, extension, color, glyph| {
                 with_app(|app| {
@@ -279,7 +267,11 @@ impl Application {
         self.panel.set_size_index(preferences.size.index());
         self.panel.set_motion_preference(preferences.motion);
         self.panel.set_shortcut(preferences.hotkey.as_str().into());
-        self.panel.set_font_choice(preferences.font.clamp(0, 2));
+        self.panel.set_font_choice(preferences.font.clamp(0, 3));
+        self.panel
+            .set_text_scale(preferences.text_scale.clamp(0, 2));
+        self.panel
+            .set_icon_style(preferences.icon_style.clamp(0, 2));
         self.panel
             .set_artwork(self.validated_artwork(preferences.artwork));
         self.panel
@@ -287,19 +279,10 @@ impl Application {
         self.paint_theme(preferences.theme);
     }
 
-    fn change_preferences(
-        &self,
-        theme: Theme,
-        size: WindowSize,
-        english: bool,
-        motion: bool,
-        shortcut: &str,
-        font: i32,
-        artwork: i32,
-    ) {
-        let Some(hotkey) = Hotkey::parse(shortcut) else {
+    fn change_preferences(&self, draft: SettingsDraft) {
+        let Some(hotkey) = Hotkey::parse(draft.shortcut.as_str()) else {
             self.panel.set_dialog_error(
-                if english {
+                if draft.english {
                     "Use a shortcut such as Ctrl+Alt+K or Win+Shift+F9."
                 } else {
                     "ใช้รูปแบบคีย์ลัด เช่น Ctrl+Alt+K หรือ Win+Shift+F9"
@@ -309,11 +292,11 @@ impl Application {
             return;
         };
         let shortcut = hotkey.to_string();
-        let artwork = self.validated_artwork(artwork);
+        let artwork = self.validated_artwork(draft.artwork);
         if shortcut != self.preferences.borrow().hotkey {
             if !native::replace_hotkey(hotkey) {
                 self.panel.set_dialog_error(
-                    if english {
+                    if draft.english {
                         "Windows could not register this shortcut. Choose another combination."
                     } else {
                         "Windows ตั้งคีย์ลัดนี้ไม่ได้ ลองเลือกคีย์ชุดอื่น"
@@ -324,17 +307,22 @@ impl Application {
             }
             self.panel.set_hotkey_available(true);
         }
-        let resized = {
+        let size = WindowSize::from_index(draft.size);
+        let (resized, icon_style_changed) = {
             let mut preferences = self.preferences.borrow_mut();
             let resized = preferences.size != size;
-            preferences.theme = theme;
+            let icon_style = draft.icon_style.clamp(0, 2);
+            let icon_style_changed = preferences.icon_style != icon_style;
+            preferences.theme = Theme::from_index(draft.theme);
             preferences.size = size;
-            preferences.english = english;
-            preferences.motion = motion;
+            preferences.english = draft.english;
+            preferences.motion = draft.motion;
             preferences.hotkey = shortcut;
-            preferences.font = font.clamp(0, 2);
+            preferences.font = draft.font.clamp(0, 3);
+            preferences.text_scale = draft.text_scale.clamp(0, 2);
+            preferences.icon_style = icon_style;
             preferences.artwork = artwork;
-            resized
+            (resized, icon_style_changed)
         };
         self.apply_preferences();
         self.sync_categories();
@@ -343,8 +331,11 @@ impl Application {
         if resized {
             native::present(
                 self.panel.window(),
-                native::pointer_panel_rect(size.proportions()),
+                native::pointer_panel_rect(size.panel_dimensions()),
             );
+        }
+        if icon_style_changed {
+            self.render_viewport(true);
         }
         self.update_wallpaper_timer();
     }
@@ -598,7 +589,7 @@ impl Application {
             previous
         };
         let size = self.preferences.borrow().size;
-        let bounds = native::pointer_panel_rect(size.proportions());
+        let bounds = native::pointer_panel_rect(size.panel_dimensions());
         self.wallpaper_state.borrow_mut().point =
             bounds.map(|r| (r.x + r.width / 2, r.y + r.height / 2));
         self.panel
@@ -861,14 +852,15 @@ impl Application {
             .collect();
         session.rendered = range;
         let active = session.visibility.expanded && !self.panel.get_loading();
-        let edge = (43.0 * self.panel.window().scale_factor())
+        let prefer_shell = self.panel.get_icon_style() == 1;
+        let edge = (45.0 * self.panel.window().scale_factor())
             .ceil()
-            .clamp(48.0, 128.0) as i32;
+            .clamp(96.0, 160.0) as i32;
         let mut requests = Vec::new();
         if active {
             for index in indices {
                 let entry = &mut session.entries[index];
-                if !entry.icon_requested {
+                if (prefer_shell || entry.tile.kind == TileKind::Shell) && !entry.icon_requested {
                     entry.icon_requested = true;
                     requests.push((index, edge));
                 } else if entry.tile.has_icon
@@ -1151,10 +1143,7 @@ impl Application {
                         session.entries = files
                             .into_iter()
                             .map(|file| {
-                                let tile = DesktopTile {
-                                    name: file.name.as_str().into(),
-                                    ..Default::default()
-                                };
+                                let tile = file.tile();
                                 Entry {
                                     file,
                                     tile,

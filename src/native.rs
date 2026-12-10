@@ -23,8 +23,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    GetScaleFactorForMonitor, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
@@ -433,7 +434,7 @@ pub(crate) fn choose_wallpaper(
     }
 }
 
-pub(crate) fn pointer_panel_rect(proportions: (i32, i32)) -> Option<Rect> {
+pub(crate) fn pointer_panel_rect(dimensions: (i32, i32)) -> Option<Rect> {
     unsafe {
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor).ok()?;
@@ -451,7 +452,8 @@ pub(crate) fn pointer_panel_rect(proportions: (i32, i32)) -> Option<Rect> {
                 width: work.right - work.left,
                 height: work.bottom - work.top,
             },
-            proportions,
+            dimensions,
+            GetScaleFactorForMonitor(monitor).map_or(100, |factor| factor.0.max(100)),
         ))
     }
 }

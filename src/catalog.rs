@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, path::Path};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::DesktopTile;
+use crate::{DesktopTile, TileKind};
 
 pub(crate) const ALL: i32 = 0;
 pub(crate) const PDF: i32 = 1;
@@ -90,6 +90,8 @@ pub(crate) struct FileMeta {
     pub(crate) identity: Option<String>,
     extension: String,
     searchable: String,
+    has_path: bool,
+    folder: bool,
 }
 
 impl FileMeta {
@@ -111,6 +113,51 @@ impl FileMeta {
             identity,
             extension,
             searchable,
+            has_path: path.is_some(),
+            folder,
+        }
+    }
+
+    pub(crate) fn tile(&self) -> DesktopTile {
+        let (kind, swatch, badge) = match (self.has_path, self.folder, self.extension.as_str()) {
+            (false, _, _) | (_, false, "lnk" | "url" | "exe" | "msi" | "appref-ms") => {
+                (TileKind::Shell, 0, String::new())
+            }
+            (_, true, _) => {
+                let swatch = self.searchable.bytes().fold(0u32, |hash, byte| {
+                    hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+                }) % 6;
+                (TileKind::Folder, swatch as i32, String::new())
+            }
+            (_, false, extension) => {
+                let (swatch, label) = match extension {
+                    "pdf" => (5, "PDF"),
+                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" => (1, extension),
+                    "xlsx" | "xls" | "csv" => (
+                        2,
+                        if extension == "xlsx" {
+                            "XLS"
+                        } else {
+                            extension
+                        },
+                    ),
+                    "zip" | "7z" | "rar" | "gz" | "tar" => (4, extension),
+                    _ => (0, extension),
+                };
+                let badge = label
+                    .chars()
+                    .take(4)
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                (TileKind::Paper, swatch, badge)
+            }
+        };
+        DesktopTile {
+            name: self.name.as_str().into(),
+            kind,
+            swatch,
+            badge: badge.into(),
+            ..Default::default()
         }
     }
 
@@ -172,6 +219,10 @@ mod tests {
         assert!(pdf.matches_category(PDF, &[]));
         assert!(!folder.matches_category(PDF, &[]));
         assert!(pdf.matches_terms(&["เอกสาร"]));
+        assert_eq!(pdf.tile().badge, "PDF");
+        assert_eq!(folder.tile().kind, TileKind::Folder);
+        let shortcut = FileMeta::new("Studio".into(), None, Some("Studio.lnk"), false);
+        assert_eq!(shortcut.tile().kind, TileKind::Shell);
     }
 
     #[test]

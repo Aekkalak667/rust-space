@@ -1,3 +1,9 @@
+import { ControlIcon, Icons } from "./artwork.slint";
+
+export global Typography {
+    in property <float> scale: 1;
+}
+
 export struct Palette {
     panel: color,
     sidebar: color,
@@ -22,6 +28,10 @@ export component Action inherits Rectangle {
     in property <bool> quiet;
     in property <bool> motion: true;
     in property <int> label-size: 14;
+    in property <string> drawing;
+    in property <length> icon-size: 18px;
+    in property <bool> align-start;
+    in property <bool> symbol-font;
     callback clicked();
 
     border-radius: 9px;
@@ -48,15 +58,22 @@ export component Action inherits Rectangle {
             }
             return reject;
         }
-        Text {
-            width: parent.width - 10px;
-            x: 5px;
+        if root.drawing != "" : ControlIcon {
+            x: root.text == "" ? (parent.width - self.width) / 2 : 10px;
+            y: (parent.height - self.height) / 2;
+            width: root.icon-size; height: self.width; drawing: root.drawing;
+            ink: root.active ? root.palette.accent : root.palette.ink;
+        }
+        if root.text != "" : Text {
+            width: max(1px, parent.width - self.x - 5px);
+            x: root.drawing != "" ? 37px : root.align-start ? 12px : 5px;
             height: parent.height;
             text: root.text;
             color: root.primary ? #ffffff : root.active ? root.palette.accent : root.palette.ink;
-            font-size: root.label-size * 1px;
+            font-size: root.label-size * Typography.scale * 1px;
+            font-family: root.symbol-font ? "Segoe UI Symbol" : "";
             font-weight: 620;
-            horizontal-alignment: center;
+            horizontal-alignment: root.align-start || root.drawing != "" ? left : center;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -64,6 +81,52 @@ export component Action inherits Rectangle {
             enabled: root.enabled;
             mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
             clicked => { root.clicked(); }
+        }
+    }
+}
+
+export component ChoiceRow inherits Rectangle {
+    in property <Palette> palette;
+    in property <string> label;
+    in property <[string]> choices;
+    in property <int> value;
+    in property <bool> expanded;
+    in property <bool> motion;
+    callback toggle();
+    callback choose(int);
+
+    height: 64px + (expanded ? choices.length * 34px + 4px : 0px);
+    background: palette.sidebar;
+    border-radius: 11px;
+    private property <length> field-width: min(193px, max(100px, self.width * 0.49));
+
+    Text {
+        x: 12px; width: max(1px, parent.width - root.field-width - 38px); height: 64px;
+        text: root.label; color: root.palette.ink; font-size: 14px * Typography.scale;
+        font-weight: 650; vertical-alignment: center; overflow: elide;
+    }
+    Action {
+        x: parent.width - root.field-width - 12px; y: 11px;
+        width: root.field-width; height: 42px;
+        palette: root.palette; motion: root.motion;
+        active: root.expanded;
+        text: root.choices[root.value]; description: root.label + " · " + self.text;
+        align-start: true; label-size: 13;
+        clicked => { root.toggle(); }
+    }
+    ControlIcon {
+        x: parent.width - 33px; y: 25px; width: 13px; height: 13px;
+        drawing: Icons.chevron; ink: root.palette.muted;
+    }
+    if root.expanded : Rectangle {
+        x: parent.width - root.field-width - 12px; y: 55px;
+        width: root.field-width; height: root.choices.length * 34px + 4px;
+        border-radius: 9px; background: root.palette.control;
+        for option[index] in root.choices : Action {
+            x: 3px; y: 2px + index * 34px; width: parent.width - 6px; height: 31px;
+            text: option; palette: root.palette; motion: root.motion;
+            quiet: true; align-start: true; label-size: 13; active: root.value == index;
+            clicked => { root.choose(index); }
         }
     }
 }
@@ -106,6 +169,7 @@ export component CategoryRow inherits Rectangle {
     in property <Palette> palette;
     in property <string> name;
     in property <string> symbol;
+    in property <string> drawing;
     in property <color> indicator;
     in property <int> count;
     in property <bool> compact;
@@ -137,16 +201,21 @@ export component CategoryRow inherits Rectangle {
         Rectangle {
             x: root.compact ? (parent.width - self.width) / 2 : 9px;
             y: (parent.height - self.height) / 2;
-            width: 20px;
-            height: 20px;
+            width: 18px;
+            height: 18px;
             border-radius: 5px;
             background: root.indicator;
-            Text {
+            if root.drawing != "" : ControlIcon {
+                x: 2px; y: 2px; width: 14px; height: 14px;
+                drawing: root.drawing; ink: #231a33;
+            }
+            if root.drawing == "" : Text {
                 width: parent.width;
                 height: parent.height;
                 color: #231a33;
                 text: root.symbol;
-                font-size: 14px;
+                font-family: "Segoe UI Symbol";
+                font-size: 12px;
                 font-weight: 650;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -159,7 +228,7 @@ export component CategoryRow inherits Rectangle {
             height: parent.height;
             text: root.name;
             color: root.active ? root.palette.accent : root.palette.ink;
-            font-size: 14px;
+            font-size: 14px * Typography.scale;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -170,7 +239,7 @@ export component CategoryRow inherits Rectangle {
             height: parent.height;
             text: root.count;
             color: root.palette.muted;
-            font-size: 12px;
+            font-size: 11px * Typography.scale;
             horizontal-alignment: right;
             vertical-alignment: center;
         }

@@ -6,9 +6,18 @@ pub(crate) struct Rect {
     pub(crate) height: i32,
 }
 
-pub(crate) fn panel_bounds(work_area: Rect, proportions: (i32, i32)) -> Rect {
-    let width = (work_area.width * proportions.0 / 100).max(1);
-    let height = (work_area.height * proportions.1 / 100).max(1);
+const SHADOW_INSET: i32 = 24;
+const WORK_AREA_MARGIN: i32 = 12;
+
+pub(crate) fn panel_bounds(work_area: Rect, dimensions: (i32, i32), scale_percent: i32) -> Rect {
+    let scale = |logical: i32| (logical * scale_percent + 50) / 100;
+    let fit = |content: i32, available: i32| {
+        scale(content + 2 * SHADOW_INSET)
+            .min(available - scale(2 * WORK_AREA_MARGIN))
+            .max(1)
+    };
+    let width = fit(dimensions.0, work_area.width);
+    let height = fit(dimensions.1, work_area.height);
     Rect {
         x: work_area.x + (work_area.width - width) / 2,
         y: work_area.y + (work_area.height - height) / 2,
@@ -95,13 +104,14 @@ mod tests {
                     width: 1920,
                     height: 1040,
                 },
-                (85, 66),
+                (1072, 680),
+                150,
             ),
             Rect {
-                x: -1776,
-                y: 197,
-                width: 1632,
-                height: 686
+                x: -1800,
+                y: 38,
+                width: 1680,
+                height: 1004
             },
         );
     }

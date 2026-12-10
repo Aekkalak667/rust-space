@@ -1,4 +1,4 @@
-import { Action, CategoryRow, Palette, ScrollThumb } from "./controls.slint";
+import { Action, CategoryRow, Palette, ScrollThumb, Typography } from "./controls.slint";
 
 export struct CategoryTile {
     id: int,
@@ -36,7 +36,7 @@ export component CategoryEditor inherits Rectangle {
 
         Text {
             text: root.tr("เพิ่มหมวด", "Add category"); color: root.palette.ink;
-            font-size: 23px; font-weight: 690;
+            font-size: 23px * Typography.scale; font-weight: 690;
         }
         Rectangle {
             y: 44px; width: parent.width; height: 42px;
@@ -46,17 +46,17 @@ export component CategoryEditor inherits Rectangle {
                 x: 10px; width: parent.width - 20px; height: parent.height;
                 visible: name-input.text == "";
                 text: root.tr("ชื่อหมวด", "Category name");
-                color: root.palette.muted; vertical-alignment: center; font-size: 15px;
+                color: root.palette.muted; vertical-alignment: center; font-size: 15px * Typography.scale;
             }
             name-input := TextInput {
                 x: 10px; width: parent.width - 20px; height: parent.height;
                 single-line: true; vertical-alignment: center; color: root.palette.ink;
-                accessible-label: root.tr("ชื่อหมวด", "Category name"); font-size: 15px;
+                accessible-label: root.tr("ชื่อหมวด", "Category name"); font-size: 15px * Typography.scale;
                 accepted => { root.submit(name-input.text, root.manual, suffix.text, root.color-choice, root.glyph-choice); }
             }
         }
 
-        Text { y: 98px; text: root.tr("สีหมวด", "Category color"); color: root.palette.muted; font-size: 13px; }
+        Text { y: 98px; text: root.tr("สีหมวด", "Category color"); color: root.palette.muted; font-size: 13px * Typography.scale; }
         for color[index] in [#b099f5,#90d6b8,#ffb38e,#9dc7ff,#f0aacf,#f9d380,#bec8d9,#b6d58d] : Rectangle {
             x: index * (parent.width / 8); y: 120px; width: max(22px,parent.width / 8 - 5px); height: 32px;
             border-radius: 8px; background: root.palette.sidebar;
@@ -73,11 +73,11 @@ export component CategoryEditor inherits Rectangle {
             }
         }
 
-        Text { y: 164px; text: root.tr("ไอคอน", "Icon"); color: root.palette.muted; font-size: 13px; }
+        Text { y: 164px; text: root.tr("ไอคอน", "Icon"); color: root.palette.muted; font-size: 13px * Typography.scale; }
         for glyph[index] in root.glyphs : Action {
             x: mod(index, 6) * parent.width / 6; y: 186px + floor(index / 6) * 32px;
             width: max(20px, parent.width / 6 - 5px); height: 28px;
-            text: glyph; active: root.glyph-choice == index;
+            text: glyph; symbol-font: true; active: root.glyph-choice == index;
             palette: root.palette; motion: root.motion;
             description: root.tr("ไอคอนหมวด ", "Category icon ") + (index + 1);
             clicked => { root.glyph-choice = index; }
@@ -110,11 +110,11 @@ export component CategoryEditor inherits Rectangle {
                 x: 10px; width: parent.width - 20px; height: parent.height;
                 visible: suffix.text == "";
                 text: root.tr("นามสกุล เช่น pdf", "Extension, e.g. pdf"); color: root.palette.muted;
-                vertical-alignment: center; font-size: 14px;
+                vertical-alignment: center; font-size: 14px * Typography.scale;
             }
             suffix := TextInput {
                 x: 10px; width: parent.width - 20px; height: parent.height;
-                single-line: true; vertical-alignment: center; font-size: 14px; color: root.palette.ink;
+                single-line: true; vertical-alignment: center; font-size: 14px * Typography.scale; color: root.palette.ink;
                 accessible-label: root.tr("นามสกุลไฟล์", "File extension");
                 accepted => { root.submit(name-input.text, root.manual, suffix.text, root.color-choice, root.glyph-choice); }
             }
@@ -129,7 +129,7 @@ export component CategoryEditor inherits Rectangle {
     Text {
         x: 18px; y: parent.height - 72px; width: parent.width - 36px; height: 18px;
         text: root.error; visible: root.error != "";
-        color: root.palette.error; font-size: 12px; overflow: elide;
+        color: root.palette.error; font-size: 12px * Typography.scale; overflow: elide;
     }
     Action {
         x: parent.width - 179px; y: parent.height - 49px; width: 70px; height: 34px;
@@ -162,12 +162,12 @@ export component AssignSheet inherits Rectangle {
     Text {
         x: 18px; y: 17px; width: parent.width - 36px; height: 31px;
         text: root.tr("จัดหมวด ", "Organize ") + root.chosen-count + root.tr(" รายการ", " items");
-        color: root.palette.ink; font-size: 21px; font-weight: 700; overflow: elide;
+        color: root.palette.ink; font-size: 21px * Typography.scale; font-weight: 700; overflow: elide;
     }
     Text {
         x: 18px; y: 56px; width: parent.width - 36px; height: 24px;
         text: root.targets.length == 0 ? root.tr("เพิ่มหมวดที่จัดเองก่อน", "Create a manual category first") : root.tr("เลือกหมวดปลายทาง", "Choose a destination");
-        color: root.palette.muted; font-size: 14px; overflow: elide;
+        color: root.palette.muted; font-size: 14px * Typography.scale; overflow: elide;
     }
     list := Flickable {
         x: 17px; y: 87px; width: parent.width - 45px; height: max(1px,parent.height - 155px);
@@ -190,7 +190,7 @@ export component AssignSheet inherits Rectangle {
     Text {
         x: 17px; y: parent.height - 68px; width: parent.width - 34px; height: 17px;
         text: root.error; visible: root.error != "";
-        color: root.palette.error; font-size: 12px; overflow: elide;
+        color: root.palette.error; font-size: 12px * Typography.scale; overflow: elide;
     }
     Action {
         x: 16px; y: parent.height - 47px; width: 68px; height: 33px;
