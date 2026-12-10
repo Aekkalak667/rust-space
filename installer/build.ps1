@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([switch]$UseHostTarget)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -20,7 +20,13 @@ try {
     if ($LASTEXITCODE -or $rustHost -ne "host: $platform") {
         throw 'Use the x64 Windows MSVC Rust toolchain to build the MSI.'
     }
-    cargo rustc --release --locked --jobs 4 --target $platform -- -C target-feature=+crt-static
+    $buildTarget = @()
+    $releaseDirectory = 'release'
+    if (!$UseHostTarget) {
+        $buildTarget = @('--target', $platform)
+        $releaseDirectory = "$platform/release"
+    }
+    cargo rustc --release --locked --jobs 4 @buildTarget -- -C target-feature=+crt-static
     if ($LASTEXITCODE) { throw 'Rust Space release build failed.' }
 
     $directory = (New-Item -ItemType Directory -Force -Path (Join-Path $target 'installer')).FullName
@@ -58,7 +64,7 @@ try {
         $icon.Dispose()
     }
 
-    $app = Join-Path $target "$platform/release/rust-space.exe"
+    $app = Join-Path $target "$releaseDirectory/rust-space.exe"
     $fontLicense = Join-Path $repo 'ui/fonts/OFL-Anuphan.txt'
     $slintLicense = Join-Path (Split-Path -Parent $slint.manifest_path) 'LICENSES/LicenseRef-Slint-Royalty-free-2.0.md'
     $msi = Join-Path $directory 'RustSpace-x64.msi'
