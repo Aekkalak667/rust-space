@@ -100,6 +100,10 @@ pub(crate) struct Preferences {
     pub(crate) double_click_open: bool,
     #[serde(default)]
     pub(crate) hide_desktop_icons: bool,
+    #[serde(default = "default_true")]
+    pub(crate) auto_check_updates: bool,
+    #[serde(default)]
+    pub(crate) last_update_check: u64,
     pub(crate) hotkey: String,
     pub(crate) font: i32,
     pub(crate) text_scale: i32,
@@ -124,6 +128,8 @@ impl Default for Preferences {
             start_with_windows: false,
             double_click_open: true,
             hide_desktop_icons: false,
+            auto_check_updates: true,
+            last_update_check: 0,
             hotkey: Hotkey::default().to_string(),
             font: 0,
             text_scale: 0,
@@ -217,6 +223,8 @@ mod tests {
         assert!(!settings.start_with_windows);
         assert!(settings.double_click_open);
         assert!(!settings.hide_desktop_icons);
+        assert!(settings.auto_check_updates);
+        assert_eq!(settings.last_update_check, 0);
     }
 
     #[test]
@@ -227,6 +235,8 @@ mod tests {
             start_with_windows: true,
             double_click_open: false,
             hide_desktop_icons: true,
+            auto_check_updates: false,
+            last_update_check: 1_796_900_000,
             ..Default::default()
         };
         settings
@@ -241,6 +251,8 @@ mod tests {
         assert!(restored.start_with_windows);
         assert!(!restored.double_click_open);
         assert!(restored.hide_desktop_icons);
+        assert!(!restored.auto_check_updates);
+        assert_eq!(restored.last_update_check, 1_796_900_000);
     }
 
     #[test]
@@ -257,6 +269,8 @@ mod tests {
         assert!(!restored.start_with_windows);
         assert!(restored.double_click_open);
         assert!(!restored.hide_desktop_icons);
+        assert!(restored.auto_check_updates);
+        assert_eq!(restored.last_update_check, 0);
     }
 
     #[test]

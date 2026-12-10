@@ -778,6 +778,27 @@ pub(crate) fn open_folder_in_explorer(path: &Path) {
     }
 }
 
+pub(crate) fn open_url(url: &str) {
+    if !url.starts_with("https://")
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return;
+    }
+    let target = HSTRING::from(url);
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            &target,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 struct ChangeHandle(HANDLE);
 
 impl Drop for ChangeHandle {

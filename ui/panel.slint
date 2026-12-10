@@ -21,6 +21,7 @@ export struct SettingsDraft {
     start-with-windows: bool,
     double-click-open: bool,
     hide-desktop-icons: bool,
+    auto-check-updates: bool,
 }
 
 export struct DesktopTile {
@@ -150,6 +151,11 @@ export component Panel inherits Window {
     in property <bool> start-with-windows: false;
     in property <bool> double-click-open: true;
     in property <bool> hide-desktop-icons: false;
+    in property <string> app-version;
+    in property <bool> auto-check-updates: true;
+    in property <string> update-version;
+    in property <bool> update-busy;
+    in property <string> update-status;
     in property <bool> can-paste: false;
     in-out property <int> item-dialog-mode;
     in-out property <string> item-dialog-value;
@@ -196,7 +202,9 @@ export component Panel inherits Window {
     private property <length> target-grid-width: max(1px, surface-width - target-workspace-x - 32px);
     private property <length> workspace-x: sidebar-width + (compact ? 22px : 40px);
     private property <length> grid-width: max(1px, surface-width - workspace-x - 32px);
-    private property <length> banner-offset: !root.hotkey-available ? 38px : 0px;
+    private property <length> hotkey-banner-offset: !root.hotkey-available ? 38px : 0px;
+    private property <length> update-banner-offset: root.update-version != "" ? 40px : 0px;
+    private property <length> banner-offset: hotkey-banner-offset + update-banner-offset;
     private property <length> row-height: narrow ? 104px : 116px;
     private property <length> grid-y: (selection-mode ? 202px : 156px) + banner-offset;
     private property <int> draft-theme;
@@ -207,6 +215,7 @@ export component Panel inherits Window {
     private property <bool> draft-start-with-windows: false;
     private property <bool> draft-double-click-open: true;
     private property <bool> draft-hide-desktop-icons: false;
+    private property <bool> draft-auto-check-updates: true;
     private property <int> draft-font;
     private property <int> draft-text-scale;
     private property <int> draft-icon-style;
@@ -274,6 +283,10 @@ export component Panel inherits Window {
     callback open-rename-dialog(int);
     callback check-clipboard();
     callback start-drag(int);
+    callback check-updates();
+    callback install-update();
+    callback open-release-notes();
+    callback dismiss-update();
 
     pure function tr(th: string, en: string) -> string { return display-english ? en : th; }
     animate sidebar-width { duration: animations ? 170ms : 0ms; easing: ease-out; }
@@ -301,6 +314,7 @@ export component Panel inherits Window {
         draft-start-with-windows = start-with-windows;
         draft-double-click-open = double-click-open;
         draft-hide-desktop-icons = hide-desktop-icons;
+        draft-auto-check-updates = auto-check-updates;
         draft-shortcut = shortcut;
         draft-font = font-choice;
         draft-text-scale = text-scale;
@@ -665,6 +679,71 @@ export component Panel inherits Window {
                     palette: root.palette; motion: root.animations;
                     enabled: root.dialog == 0;
                     clicked => { root.open-settings(); }
+                }
+            }
+
+            if root.update-version != "" : Rectangle {
+                x: root.workspace-x; y: 78px + root.hotkey-banner-offset; width: root.grid-width; height: 34px;
+                border-radius: 9px;
+                background: root.palette.accent.transparentize(0.86);
+                border-width: 1px;
+                border-color: root.palette.accent.transparentize(0.62);
+                HorizontalLayout {
+                    padding-left: 11px; padding-right: 4px; spacing: 6px;
+                    alignment: stretch;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 72px;
+                        text: root.tr("มีเวอร์ชันใหม่ v", "Update available: v") + root.update-version;
+                        color: root.palette.ink;
+                        font-size: 12px * Typography.scale;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        width: root.update-busy ? 124px : 96px;
+                        height: 34px;
+                        Action {
+                            x: 0px; y: 4px; width: parent.width; height: 26px;
+                            primary: true; label-size: 12;
+                            text: root.update-busy ? root.tr("กำลังดาวน์โหลด…", "Downloading…") : root.tr("อัปเดตเลย", "Update now");
+                            palette: root.palette; motion: root.animations;
+                            enabled: root.dialog == 0 && !root.update-busy;
+                            clicked => { root.install-update(); }
+                        }
+                    }
+
+                    if root.grid-width >= 360px : Rectangle {
+                        horizontal-stretch: 0;
+                        width: 78px;
+                        height: 34px;
+                        Action {
+                            x: 0px; y: 4px; width: parent.width; height: 26px;
+                            quiet: true; label-size: 12;
+                            text: root.tr("รายละเอียด", "Notes");
+                            palette: root.palette; motion: root.animations;
+                            enabled: root.dialog == 0;
+                            clicked => { root.open-release-notes(); }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        width: 26px;
+                        height: 34px;
+                        Action {
+                            x: 0px; y: 4px; width: 26px; height: 26px;
+                            quiet: true; drawing: Icons.close; icon-size: 12px;
+                            description: root.tr("ซ่อนการแจ้งเตือนอัปเดต", "Dismiss update notice");
+                            palette: root.palette; motion: root.animations;
+                            enabled: root.dialog == 0 && !root.update-busy;
+                            clicked => { root.dismiss-update(); }
+                        }
+                    }
                 }
             }
 
@@ -1371,6 +1450,11 @@ export component Panel inherits Window {
                     start-with-windows <=> root.draft-start-with-windows;
                     double-click-open <=> root.draft-double-click-open;
                     hide-desktop-icons <=> root.draft-hide-desktop-icons;
+                    auto-check-updates <=> root.draft-auto-check-updates;
+                    app-version: root.app-version;
+                    update-version: root.update-version;
+                    update-busy: root.update-busy;
+                    update-status: root.update-status;
                     shortcut <=> root.draft-shortcut; font-choice <=> root.draft-font;
                     text-scale <=> root.draft-text-scale; icon-style <=> root.draft-icon-style;
                     artwork <=> root.draft-artwork;
@@ -1383,6 +1467,9 @@ export component Panel inherits Window {
                     import-wallpaper => { root.import-wallpaper(); }
                     preview-imported-wallpaper(index) => { root.preview-imported-wallpaper(index); }
                     delete-imported-wallpaper(id) => { root.delete-imported-wallpaper(id); }
+                    check-updates => { root.check-updates(); }
+                    install-update => { root.install-update(); }
+                    open-release-notes => { root.open-release-notes(); }
                     preview-theme(index) => { root.preview-theme(index); }
                     cancel => { root.close-dialog(); }
                     save => {
@@ -1393,7 +1480,8 @@ export component Panel inherits Window {
                             auto-hide-on-blur: root.draft-auto-hide-on-blur,
                             start-with-windows: root.draft-start-with-windows,
                             double-click-open: root.draft-double-click-open,
-                            hide-desktop-icons: root.draft-hide-desktop-icons
+                            hide-desktop-icons: root.draft-hide-desktop-icons,
+                            auto-check-updates: root.draft-auto-check-updates
                         });
                     }
                 }

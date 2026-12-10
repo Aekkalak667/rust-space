@@ -52,9 +52,10 @@ Built in native **Rust** with **Slint** and **Win32 Shell APIs**, Rust Space sta
 - Multi-select items to add, move, or remove from categories, or use **Add Items** inside a custom category to pick directly from your Desktop.
 - Instant ranked search by filename or file extension, plus configurable sort ordering and quick category switching (`Ctrl+1`–`9`).
 
-### Performance & Security
+### Performance, Security & Updates
 - Native Rust + Slint release binary with static CRT (`+crt-static`) and ~0.00% idle CPU in `--background` tray mode (see [`docs/performance.md`](docs/performance.md)).
 - Per-user installation with no Administrator elevation required, zero telemetry, atomic preference writes, bounded file parsing, and verified SHA-256 installer artifacts.
+- **Daily GitHub Update Check & One-Click Verified MSI Updater**: Checks GitHub Releases at most once every 24 hours when the panel opens (zero background network traffic while hidden, configurable or manual in **Settings → General → Updates**). Downloads the MSI and `.sha256` sidecar over TLS 1.2+ WinHTTP (validating every redirect hop against trusted GitHub hosts), verifies SHA-256 via Windows CNG before launching the MSI upgrade, and safely restores desktop icons before exiting.
 
 ---
 
@@ -181,7 +182,7 @@ Outputs `target\installer\RustSpace-x64.msi` and `target\installer\RustSpace-x64
 | **App Core** | `src/main.rs`, `src/panel_model.rs` | Slint UI bootstrap, event loop, callbacks, tray/hotkey orchestration, view models |
 | **Desktop & Shell** | `src/desktop.rs`, `src/native.rs` | Desktop enumeration, thumbnails, file ops, Explorer clipboard, Drag & Drop, Live Sync, `IContextMenu`, safe icon hiding |
 | **Catalog & Search** | `src/catalog.rs`, `src/hotkey.rs` | Custom & extension-based categories, ranked search, sorting, global hotkey parsing |
-| **Appearance & State** | `src/theme.rs`, `src/wallpaper.rs`, `src/icon_treatment.rs`, `src/preferences.rs` | Graphite/Glass/Ivory palettes, wallpaper management, icon halo reduction, atomic JSON preferences |
+| **Appearance & State** | `src/theme.rs`, `src/wallpaper.rs`, `src/icon_treatment.rs`, `src/preferences.rs`, `src/updater.rs` | Graphite/Glass/Ivory palettes, wallpaper management, icon halo reduction, atomic JSON preferences, WinHTTP + CNG SHA-256 verified GitHub updater |
 | **UI Layer** | `ui/panel.slint`, `ui/settings.slint`, `ui/categories.slint`, `ui/controls.slint`, `ui/artwork.slint` | Declarative bilingual Slint interface and bundled Anuphan font/wallpaper assets |
 | **Packaging** | `build.rs`, `installer/RustSpace.wxs`, `installer/build.ps1` | Exe icon embedding, WiX v6 MSI setup wizard, checksum & optional Authenticode signing |
 

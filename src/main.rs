@@ -8,6 +8,7 @@ mod native;
 mod panel_model;
 mod preferences;
 mod theme;
+mod updater;
 mod wallpaper;
 
 use std::{
@@ -199,6 +200,10 @@ struct Application {
     previewed_imported: Cell<i32>,
     preview_generation: Cell<u64>,
     inspected_icon: RefCell<Option<String>>,
+    available_update: RefCell<Option<updater::ReleaseInfo>>,
+    update_checked_session: Cell<bool>,
+    update_checking: Cell<bool>,
+    update_downloading: Cell<bool>,
 }
 
 fn sync_vec_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
@@ -376,6 +381,7 @@ impl Application {
         panel.set_tiles(ModelRc::from(rendered_tiles.clone()));
         panel.set_categories(ModelRc::from(categories_model.clone()));
         panel.set_targets(ModelRc::from(targets_model.clone()));
+        panel.set_app_version(updater::CURRENT_VERSION.into());
         panel.set_category_glyphs(ModelRc::new(VecModel::from(
             GLYPHS
                 .into_iter()
@@ -406,6 +412,10 @@ impl Application {
             previewed_imported: Cell::new(-1),
             preview_generation: Cell::new(0),
             inspected_icon: RefCell::default(),
+            available_update: RefCell::default(),
+            update_checked_session: Cell::new(false),
+            update_checking: Cell::new(false),
+            update_downloading: Cell::new(false),
         });
         APPLICATION.with_borrow_mut(|current| *current = Rc::downgrade(&app));
         if installer_hide_applied {
@@ -454,6 +464,14 @@ impl Application {
             .on_check_clipboard(|| with_app(Self::check_clipboard));
         self.panel
             .on_start_drag(|index| with_app(|app| app.start_drag(index)));
+        self.panel
+            .on_check_updates(|| with_app(|app| app.check_updates(false)));
+        self.panel
+            .on_install_update(|| with_app(Self::install_update));
+        self.panel
+            .on_open_release_notes(|| with_app(Self::open_release_notes));
+        self.panel
+            .on_dismiss_update(|| with_app(Self::dismiss_update));
         self.panel
             .on_inspect_icon(|index| with_app(|app| app.inspect_icon(index)));
         self.panel
@@ -710,6 +728,8 @@ impl Application {
         self.panel
             .set_hide_desktop_icons(preferences.hide_desktop_icons);
         self.panel
+            .set_auto_check_updates(preferences.auto_check_updates);
+        self.panel
             .set_sort_order(preferences.sort_order.clamp(0, 3));
         self.panel.set_shortcut(preferences.hotkey.as_str().into());
         self.panel.set_font_choice(preferences.font.clamp(0, 3));
@@ -801,6 +821,7 @@ impl Application {
             preferences.start_with_windows = draft.start_with_windows;
             preferences.double_click_open = draft.double_click_open;
             preferences.hide_desktop_icons = draft.hide_desktop_icons;
+            preferences.auto_check_updates = draft.auto_check_updates;
             preferences.hotkey = shortcut;
             preferences.font = draft.font.clamp(0, 3);
             preferences.text_scale = draft.text_scale.clamp(0, 2);
@@ -1261,6 +1282,196 @@ impl Application {
             });
         }
         self.update_wallpaper_timer();
+        self.maybe_auto_check_updates();
+    }
+
+    fn updates_directory(&self) -> Option<PathBuf> {
+        self.preferences_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|path| path.join("Updates"))
+            .or_else(|| {
+                native::local_app_data_dir().map(|base| base.join("RustSpace").join("Updates"))
+            })
+    }
+
+    fn maybe_auto_check_updates(&self) {
+        if self.update_checked_session.get()
+            || self.update_checking.get()
+            || self.update_downloading.get()
+        {
+            return;
+        }
+        let (enabled, last_check) = {
+            let prefs = self.preferences.borrow();
+            (prefs.auto_check_updates, prefs.last_update_check)
+        };
+        if !enabled {
+            return;
+        }
+        let now = unix_now();
+        if now.saturating_sub(last_check) < updater::CHECK_INTERVAL_SECS {
+            self.update_checked_session.set(true);
+            return;
+        }
+        self.update_checked_session.set(true);
+        self.preferences.borrow_mut().last_update_check = now;
+        self.save_preferences();
+        self.check_updates(true);
+    }
+
+    fn check_updates(&self, silent: bool) {
+        if self.update_checking.get() || self.update_downloading.get() {
+            return;
+        }
+        self.update_checking.set(true);
+        if !silent {
+            self.panel.set_update_busy(true);
+            self.panel
+                .set_update_status(self.local("กำลังตรวจสอบ…", "Checking…").into());
+            self.update_checked_session.set(true);
+            self.preferences.borrow_mut().last_update_check = unix_now();
+            self.save_preferences();
+        }
+        let result = updater::check_latest(move |outcome| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| app.update_check_finished(silent, outcome));
+            });
+        });
+        if let Err(error) = result {
+            self.update_check_finished(silent, updater::CheckResult::Failed(error.to_string()));
+        }
+    }
+
+    fn update_check_finished(&self, silent: bool, result: updater::CheckResult) {
+        self.update_checking.set(false);
+        self.panel.set_update_busy(self.update_downloading.get());
+        match result {
+            updater::CheckResult::UpToDate => {
+                *self.available_update.borrow_mut() = None;
+                self.panel.set_update_version("".into());
+                if !silent {
+                    self.panel.set_update_status(
+                        self.local("เป็นเวอร์ชันล่าสุดแล้ว", "You're up to date").into(),
+                    );
+                }
+            }
+            updater::CheckResult::Available(info) => {
+                let version = info.version.clone();
+                *self.available_update.borrow_mut() = Some(info);
+                self.panel.set_update_version(version.as_str().into());
+                let status = if self.preferences.borrow().english {
+                    format!("Update available: v{version}")
+                } else {
+                    format!("พบเวอร์ชันใหม่ v{version}")
+                };
+                self.panel.set_update_status(status.into());
+            }
+            updater::CheckResult::Failed(error) => {
+                eprintln!("Rust Space update check: {error}");
+                if !silent {
+                    self.panel.set_update_status(
+                        self.local(
+                            "ตรวจสอบอัปเดตไม่สำเร็จ โปรดลองอีกครั้ง",
+                            "Could not check for updates. Please try again.",
+                        )
+                        .into(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn install_update(&self) {
+        if self.update_downloading.get() || self.update_checking.get() {
+            return;
+        }
+        let Some(release) = self.available_update.borrow().clone() else {
+            return;
+        };
+        let Some(updates_dir) = self.updates_directory() else {
+            let message = self.local(
+                "ไม่พบโฟลเดอร์สำหรับดาวน์โหลดอัปเดต",
+                "Could not locate the updates directory.",
+            );
+            self.panel.set_update_status(message.into());
+            self.panel.set_message(message.into());
+            return;
+        };
+        let version = release.version.clone();
+        self.update_downloading.set(true);
+        self.panel.set_update_busy(true);
+        self.panel.set_message("".into());
+        let status = if self.preferences.borrow().english {
+            format!("Downloading & verifying v{version}…")
+        } else {
+            format!("กำลังดาวน์โหลดและตรวจ SHA-256 v{version}…")
+        };
+        self.panel.set_update_status(status.into());
+        let result = updater::download_and_verify(release, updates_dir, move |outcome| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| app.update_download_finished(outcome));
+            });
+        });
+        if let Err(error) = result {
+            self.update_download_finished(Err(error.to_string()));
+        }
+    }
+
+    fn update_download_finished(&self, result: Result<PathBuf, String>) {
+        self.update_downloading.set(false);
+        self.panel.set_update_busy(false);
+        match result {
+            Ok(msi_path) => {
+                native::restore_windows_desktop_icons_if_hidden_by_app();
+                match updater::launch_msi_upgrade(&msi_path) {
+                    Ok(()) => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    Err(error) => {
+                        eprintln!("Rust Space launch MSI upgrade: {error}");
+                        if self.preferences.borrow().hide_desktop_icons {
+                            let _ = native::set_windows_desktop_icons_hidden(true);
+                        }
+                        let message = self.local(
+                            "เปิดโปรแกรมติดตั้งอัปเดตไม่สำเร็จ",
+                            "Could not launch the update installer.",
+                        );
+                        self.panel.set_update_status(message.into());
+                        self.panel.set_message(message.into());
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("Rust Space update download: {error}");
+                let message = if error.contains("SHA-256") {
+                    self.local(
+                        "ตรวจสอบความถูกต้อง SHA-256 ไม่ผ่าน ยกเลิกการอัปเดตแล้ว",
+                        "SHA-256 verification failed. Update aborted.",
+                    )
+                } else {
+                    self.local(
+                        "ดาวน์โหลดอัปเดตไม่สำเร็จ โปรดลองอีกครั้ง",
+                        "Could not download the update. Please try again.",
+                    )
+                };
+                self.panel.set_update_status(message.into());
+                self.panel.set_message(message.into());
+            }
+        }
+    }
+
+    fn open_release_notes(&self) {
+        if let Some(info) = self.available_update.borrow().as_ref() {
+            native::open_url(&info.html_url);
+        }
+    }
+
+    fn dismiss_update(&self) {
+        if self.update_downloading.get() {
+            return;
+        }
+        self.panel.set_update_version("".into());
     }
 
     fn hide(&self) {
@@ -3180,6 +3391,12 @@ impl Application {
             }
         }
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 fn normalize_dir_key(path: &Path) -> String {

@@ -5,6 +5,14 @@ All notable changes to **Rust Space** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Daily GitHub Update Notification & One-Click SHA-256 Verified MSI Updater**:
+  - Native Windows WinHTTP (TLS 1.2+) update checker with manual per-hop redirect validation against trusted GitHub hosts and zero new Rust crate dependencies.
+  - Checks GitHub Releases at most once every 24 hours when the panel is opened (zero network activity while hidden in tray), with an in-panel update banner (**Update now**, **Notes**, dismiss) and **Settings → General → Updates** controls (daily auto-check toggle, manual **Check now**, **Update to v...**, and **Release notes**).
+  - Streaming Windows CNG SHA-256 verification against the release `.sha256` sidecar into an atomic temporary file before restoring Windows desktop icons, launching `msiexec.exe /i`, and exiting cleanly.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

@@ -52,9 +52,10 @@
 - เลือกหลายรายการเพื่อเพิ่ม ย้าย หรือนำออกจากหมวด และใช้ปุ่ม **เพิ่มรายการ** ภายในหมวดจัดเองเพื่อเลือกจาก Desktop ได้สะดวก
 - ค้นหาชื่อไฟล์หรือนามสกุลไฟล์พร้อมจัดอันดับความตรงกันแบบทันที ปรับการเรียงลำดับ และสลับหมวดไวด้วย `Ctrl+1`–`9`
 
-### ประสิทธิภาพและความปลอดภัย
+### ประสิทธิภาพ ความปลอดภัย และการอัปเดต
 - คอมไพล์เป็นไฟล์ไบนารีเนทีฟด้วย Rust + Slint พร้อม static CRT (`+crt-static`) ใช้ CPU ขณะซ่อนในโหมด `--background` ราว 0.00% (ดูผลวัดใน [`docs/performance.md`](docs/performance.md))
 - ติดตั้งเฉพาะบัญชีผู้ใช้ปัจจุบัน ไม่ต้องใช้สิทธิ์ Administrator, ไม่มีระบบส่งข้อมูลกลับ (no telemetry), บันทึกค่าตั้งค่าแบบ atomic พร้อมจำกัดขนาดไฟล์และตรวจสอบค่า SHA-256 ของตัวติดตั้ง
+- **ตรวจหาอัปเดตจาก GitHub วันละ 1 ครั้ง + อัปเดต MSI คลิกเดียวพร้อมยืนยัน SHA-256**: ตรวจหาเวอร์ชันใหม่จาก GitHub Releases ไม่เกินวันละ 1 ครั้งเฉพาะเมื่อเปิดแผง (ไม่มีการใช้เครือข่ายขณะซ่อนใน tray และเปิด/ปิดหรือกดตรวจเองได้ใน **ตั้งค่า → ทั่วไป → การอัปเดต**) ดาวน์โหลดผ่าน WinHTTP TLS 1.2+ โดยตรวจโฮสต์ที่เชื่อถือได้ทุก redirect hop, ตรวจสอบ SHA-256 ด้วย Windows CNG ก่อนเริ่มติดตั้ง MSI และคืนค่าไอคอนหน้าจอ Windows อย่างปลอดภัยก่อนปิดแอป
 
 ---
 
@@ -181,7 +182,7 @@ cargo test --release --locked -- --ignored
 | **แกนหลักของแอป** | `src/main.rs`, `src/panel_model.rs` | จุดเริ่มต้น Slint UI, จัดการเหตุการณ์ tray/hotkey, callback และการแปลงข้อมูลเข้าสู่ UI |
 | **Desktop & Shell** | `src/desktop.rs`, `src/native.rs` | อ่านรายการ Desktop, พรีวิวรูปภาพ, จัดการไฟล์, คลิปบอร์ด Explorer, Drag & Drop, Live Sync, `IContextMenu` และการซ่อนไอคอนอย่างปลอดภัย |
 | **หมวดหมู่และการค้นหา** | `src/catalog.rs`, `src/hotkey.rs` | จัดการหมวดจัดเองและกฎนามสกุลไฟล์, การค้นหาจัดอันดับ, การเรียงลำดับ และการตรวจคีย์ลัด |
-| **รูปลักษณ์และค่าตั้งค่า** | `src/theme.rs`, `src/wallpaper.rs`, `src/icon_treatment.rs`, `src/preferences.rs` | ชุดสี Graphite/Glass/Ivory, ระบบวอลเปเปอร์, ลดพื้นขาวไอคอน และการบันทึก JSON แบบ atomic |
+| **รูปลักษณ์และค่าตั้งค่า** | `src/theme.rs`, `src/wallpaper.rs`, `src/icon_treatment.rs`, `src/preferences.rs`, `src/updater.rs` | ชุดสี Graphite/Glass/Ivory, ระบบวอลเปเปอร์, ลดพื้นขาวไอคอน, การบันทึก JSON แบบ atomic และระบบตรวจหา/อัปเดต MSI ยืนยัน SHA-256 ผ่าน WinHTTP + Windows CNG |
 | **ส่วนติดต่อผู้ใช้** | `ui/panel.slint`, `ui/settings.slint`, `ui/categories.slint`, `ui/controls.slint`, `ui/artwork.slint` | UI ภาษาไทย/อังกฤษด้วย Slint พร้อมฟอนต์ Anuphan และภาพพื้นหลังในตัว |
 | **ตัวติดตั้ง** | `build.rs`, `installer/RustSpace.wxs`, `installer/build.ps1` | ฝังไอคอนลง `.exe`, นิยามตัวติดตั้ง WiX v6, สร้างค่า SHA-256 และรองรับการเซ็นโค้ด |
 
