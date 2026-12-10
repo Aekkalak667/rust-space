@@ -7,6 +7,8 @@
     <Icon Id="RustSpaceIcon" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="RustSpaceIcon" />
 
+    <StandardDirectory Id="System64Folder" />
+
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="UserProgramsFolder" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="RustSpace">
@@ -34,6 +36,23 @@
         </Component>
       </Directory>
     </StandardDirectory>
+
+    <!--
+      MSI's RemoveRegistry table (<RemoveRegistryValue>) runs on install/upgrade, not uninstall,
+      and <RemoveRegistryKey> deletes an entire key (unsafe on the shared Run key).
+      Use a deferred per-user CustomAction with absolute System64Folder\reg.exe so full uninstall
+      cleanly removes the optional "Start with Windows" entry while preserving it across upgrades.
+    -->
+    <CustomAction Id="RemoveAutorunEntry"
+                  Directory="System64Folder"
+                  ExeCommand='"[System64Folder]reg.exe" delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v RustSpace /f'
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RemoveAutorunEntry" Before="RemoveFiles" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
 
     <Feature Id="RustSpace" Title="Rust Space">
       <ComponentRef Id="RustSpaceFiles" />

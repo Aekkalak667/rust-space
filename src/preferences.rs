@@ -1,7 +1,9 @@
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +13,36 @@ use crate::{
     hotkey::Hotkey,
     theme::Theme,
 };
+
+const MAX_PREFERENCES_BYTES: u64 = 4 * 1024 * 1024;
+static SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+fn default_true() -> bool {
+    true
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,6 +90,12 @@ pub(crate) struct Preferences {
     pub(crate) compact_sidebar: bool,
     pub(crate) size: WindowSize,
     pub(crate) motion: bool,
+    #[serde(default = "default_true")]
+    pub(crate) auto_hide_on_blur: bool,
+    #[serde(default)]
+    pub(crate) sort_order: i32,
+    #[serde(default)]
+    pub(crate) start_with_windows: bool,
     pub(crate) hotkey: String,
     pub(crate) font: i32,
     pub(crate) text_scale: i32,
@@ -77,6 +115,9 @@ impl Default for Preferences {
             compact_sidebar: false,
             size: WindowSize::Standard,
             motion: true,
+            auto_hide_on_blur: true,
+            sort_order: 0,
+            start_with_windows: false,
             hotkey: Hotkey::default().to_string(),
             font: 0,
             text_scale: 0,
@@ -91,15 +132,12 @@ impl Default for Preferences {
 
 impl Preferences {
     pub(crate) fn path() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA").map(|base| {
-            PathBuf::from(base)
-                .join("RustSpace")
-                .join("preferences.json")
-        })
+        crate::native::local_app_data_dir()
+            .map(|base| base.join("RustSpace").join("preferences.json"))
     }
 
     pub(crate) fn load(path: Option<&Path>) -> Self {
-        path.and_then(|path| fs::read(path).ok())
+        path.and_then(read_limited)
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
             .and_then(Self::migrate)
             .unwrap_or_default()
@@ -127,13 +165,34 @@ impl Preferences {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let temporary = path.with_extension("tmp");
-        let mut file = fs::File::create(&temporary)?;
+        let pid = std::process::id();
+        let nonce = SAVE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_file_name(format!("preferences.{pid}.{nonce}.tmp"));
+        let mut guard = TempFileGuard::new(temporary);
+        let mut file = fs::File::create(&guard.path)?;
         serde_json::to_writer_pretty(&mut file, self)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(temporary, path)
+        fs::rename(&guard.path, path)?;
+        guard.disarm();
+        Ok(())
     }
+}
+
+fn read_limited(path: &Path) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if metadata.len() > MAX_PREFERENCES_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_PREFERENCES_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PREFERENCES_BYTES {
+        return None;
+    }
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -147,11 +206,19 @@ mod tests {
         assert_eq!(settings.size, WindowSize::Standard);
         assert!(!settings.compact_sidebar);
         assert!(settings.motion);
+        assert!(settings.auto_hide_on_blur);
+        assert_eq!(settings.sort_order, 0);
+        assert!(!settings.start_with_windows);
     }
 
     #[test]
     fn preferences_round_trip_preserves_custom_categories() {
-        let mut settings = Preferences::default();
+        let mut settings = Preferences {
+            auto_hide_on_blur: false,
+            sort_order: 2,
+            start_with_windows: true,
+            ..Default::default()
+        };
         settings
             .categories
             .push(Category::new(3, "งาน".into(), 0, 0, None));
@@ -159,6 +226,39 @@ mod tests {
         let restored: Preferences = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored.categories.last().unwrap().name, "งาน");
         assert_eq!(restored.theme, Theme::Graphite);
+        assert!(!restored.auto_hide_on_blur);
+        assert_eq!(restored.sort_order, 2);
+        assert!(restored.start_with_windows);
+    }
+
+    #[test]
+    fn existing_v2_preferences_fill_new_fields_with_defaults() {
+        let legacy_v2 = r#"{"version":2,"theme":"ivory","english":true}"#;
+        let restored = serde_json::from_str::<Preferences>(legacy_v2)
+            .unwrap()
+            .migrate()
+            .unwrap();
+        assert_eq!(restored.theme, Theme::Ivory);
+        assert!(restored.english);
+        assert!(restored.auto_hide_on_blur);
+        assert_eq!(restored.sort_order, 0);
+        assert!(!restored.start_with_windows);
+    }
+
+    #[test]
+    fn oversized_preferences_file_is_ignored() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("rust-space-oversized-prefs-{nonce}.json"));
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_PREFERENCES_BYTES + 1).unwrap();
+        drop(file);
+        assert!(read_limited(&path).is_none());
+        let loaded = Preferences::load(Some(&path));
+        assert_eq!(loaded.theme, Theme::Graphite);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use slint::{Image, Rgba8Pixel};
+use slint::Image;
 
 pub(crate) fn remove_invalid_shell_border(image: &mut image::RgbaImage) -> bool {
     fn is_dim_neutral([red, green, blue, alpha]: [u8; 4]) -> bool {
@@ -68,75 +68,121 @@ pub(crate) fn normalize_premultiplied_alpha(image: &mut image::RgbaImage) {
     }
 }
 
+fn is_white_rgba(pixel: &[u8]) -> bool {
+    let [red, green, blue, alpha] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+    alpha >= 216
+        && red >= 216
+        && green >= 216
+        && blue >= 216
+        && red.abs_diff(green) <= 16
+        && green.abs_diff(blue) <= 16
+}
+
+fn has_reducible_white_plate(rgba: &[u8], width: usize, height: usize) -> bool {
+    if width < 8 || height < 8 {
+        return false;
+    }
+    let Some(expected_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    if rgba.len() != expected_len {
+        return false;
+    }
+
+    let pixel_is_white = |index: usize| {
+        let offset = index * 4;
+        is_white_rgba(&rgba[offset..offset + 4])
+    };
+    let bottom_start = (height - 1) * width;
+    let top_white = (0..width).filter(|&x| pixel_is_white(x)).count();
+    let bottom_white = (0..width)
+        .filter(|&x| pixel_is_white(bottom_start + x))
+        .count();
+    let left_white = (0..height).filter(|&y| pixel_is_white(y * width)).count();
+    let right_white = (0..height)
+        .filter(|&y| pixel_is_white(y * width + width - 1))
+        .count();
+    if top_white * 4 < width * 3
+        || bottom_white * 4 < width * 3
+        || left_white * 4 < height * 3
+        || right_white * 4 < height * 3
+    {
+        return false;
+    }
+
+    let total_pixels = width * height;
+    let non_white_artwork = rgba
+        .chunks_exact(4)
+        .filter(|pixel| pixel[3] >= 170 && !is_white_rgba(pixel))
+        .count();
+    non_white_artwork * 20 >= total_pixels
+}
+
+fn flood_clear_white_plate(rgba: &mut [u8], width: usize, height: usize) {
+    let mut pending = VecDeque::with_capacity(2 * (width + height));
+    let enqueue_if_white = |rgba: &mut [u8], pending: &mut VecDeque<usize>, index: usize| {
+        let offset = index * 4;
+        if is_white_rgba(&rgba[offset..offset + 4]) {
+            rgba[offset..offset + 4].fill(0);
+            pending.push_back(index);
+        }
+    };
+
+    let bottom_start = (height - 1) * width;
+    for x in 0..width {
+        enqueue_if_white(rgba, &mut pending, x);
+        enqueue_if_white(rgba, &mut pending, bottom_start + x);
+    }
+    for y in 1..height - 1 {
+        let row = y * width;
+        enqueue_if_white(rgba, &mut pending, row);
+        enqueue_if_white(rgba, &mut pending, row + width - 1);
+    }
+
+    while let Some(index) = pending.pop_front() {
+        let x = index % width;
+        let y = index / width;
+        if x > 0 {
+            enqueue_if_white(rgba, &mut pending, index - 1);
+        }
+        if x + 1 < width {
+            enqueue_if_white(rgba, &mut pending, index + 1);
+        }
+        if y > 0 {
+            enqueue_if_white(rgba, &mut pending, index - width);
+        }
+        if y + 1 < height {
+            enqueue_if_white(rgba, &mut pending, index + width);
+        }
+    }
+}
+
+pub(crate) fn reduce_white_plate_rgba(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let width = width as usize;
+    let height = height as usize;
+    if !has_reducible_white_plate(rgba, width, height) {
+        return None;
+    }
+    let mut reduced = rgba.to_vec();
+    flood_clear_white_plate(&mut reduced, width, height);
+    Some(reduced)
+}
+
 pub(crate) fn reduce_white_plate(original: &Image) -> Option<Image> {
     let mut image = original.to_rgba8_premultiplied()?;
     let width = image.width() as usize;
     let height = image.height() as usize;
-    if width < 8 || height < 8 {
+    if !has_reducible_white_plate(image.as_bytes(), width, height) {
         return None;
     }
-
-    let pixels = image.make_mut_slice();
-    let is_white = |pixel: &Rgba8Pixel| {
-        pixel.a >= 216
-            && pixel.r >= 216
-            && pixel.g >= 216
-            && pixel.b >= 216
-            && pixel.r.abs_diff(pixel.g) <= 16
-            && pixel.g.abs_diff(pixel.b) <= 16
-    };
-    let edges = [
-        (0..width).collect::<Vec<_>>(),
-        ((height - 1) * width..height * width).collect(),
-        (0..height).map(|row| row * width).collect(),
-        (0..height).map(|row| row * width + width - 1).collect(),
-    ];
-    if edges.iter().any(|edge| {
-        edge.iter()
-            .filter(|&&index| is_white(&pixels[index]))
-            .count()
-            * 4
-            < edge.len() * 3
-    }) {
-        return None;
-    }
-    if pixels
-        .iter()
-        .filter(|pixel| pixel.a >= 170 && !is_white(pixel))
-        .count()
-        * 20
-        < pixels.len()
-    {
-        return None;
-    }
-    let mut pending = VecDeque::from_iter(edges.into_iter().flatten());
-    while let Some(index) = pending.pop_front() {
-        if !is_white(&pixels[index]) {
-            continue;
-        }
-        pixels[index] = Rgba8Pixel::new(0, 0, 0, 0);
-        let x = index % width;
-        let y = index / width;
-        if x > 0 {
-            pending.push_back(index - 1);
-        }
-        if x + 1 < width {
-            pending.push_back(index + 1);
-        }
-        if y > 0 {
-            pending.push_back(index - width);
-        }
-        if y + 1 < height {
-            pending.push_back(index + width);
-        }
-    }
+    flood_clear_white_plate(image.make_mut_bytes(), width, height);
     Some(Image::from_rgba8_premultiplied(image))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slint::SharedPixelBuffer;
+    use slint::{Rgba8Pixel, SharedPixelBuffer};
 
     #[test]
     fn strips_a_malformed_shell_frame_and_keeps_the_artwork() {
@@ -193,5 +239,45 @@ mod tests {
         original.make_mut_slice().fill(Rgba8Pixel::new(0, 0, 0, 0));
         original.make_mut_slice()[65] = white;
         assert!(reduce_white_plate(&Image::from_rgba8_premultiplied(original)).is_none());
+    }
+
+    #[test]
+    fn reduce_white_plate_rgba_matches_image_output_and_validates_inputs() {
+        let white = [255u8, 255, 255, 255];
+        let blue = [36u8, 68, 172, 255];
+        let mut raw = Vec::with_capacity(12 * 12 * 4);
+        for y in 0..12 {
+            for x in 0..12 {
+                let pixel = if (3..9).contains(&x) && (3..9).contains(&y) {
+                    if x == 5 && y == 5 { white } else { blue }
+                } else {
+                    white
+                };
+                raw.extend_from_slice(&pixel);
+            }
+        }
+
+        let reduced = reduce_white_plate_rgba(&raw, 12, 12).expect("white plate reduced");
+        let via_image = reduce_white_plate(&Image::from_rgba8_premultiplied(SharedPixelBuffer::<
+            Rgba8Pixel,
+        >::clone_from_slice(
+            &raw, 12, 12
+        )))
+        .expect("image white plate reduced")
+        .to_rgba8_premultiplied()
+        .unwrap();
+
+        assert_eq!(reduced.as_slice(), via_image.as_bytes());
+        assert_eq!(&reduced[0..4], &[0, 0, 0, 0]);
+        let inner_white = (5 * 12 + 5) * 4;
+        assert_eq!(&reduced[inner_white..inner_white + 4], &white);
+        let mark_pixel = (5 * 12 + 7) * 4;
+        assert_eq!(&reduced[mark_pixel..mark_pixel + 4], &blue);
+
+        // Rejects too-small icons, mismatched slice lengths, and all-white icons.
+        assert!(reduce_white_plate_rgba(&raw[..7 * 7 * 4], 7, 7).is_none());
+        assert!(reduce_white_plate_rgba(&raw[..100], 12, 12).is_none());
+        let all_white = vec![255u8; 12 * 12 * 4];
+        assert!(reduce_white_plate_rgba(&all_white, 12, 12).is_none());
     }
 }

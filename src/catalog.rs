@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, path::Path};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{DesktopTile, TileKind};
@@ -11,6 +11,10 @@ pub(crate) const PICTURES: i32 = 2;
 pub(crate) const FIRST_CUSTOM: i32 = 3;
 const PICTURE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "heic", "avif", "svg",
+];
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "bat", "cmd", "ps1", "vbs", "js", "jse", "hta", "scr", "com", "pif", "wsf", "wsh", "cpl",
+    "reg", "jar", "msix",
 ];
 
 pub(crate) const PALETTE: [[u8; 3]; 8] = [
@@ -89,6 +93,14 @@ pub(crate) fn default_categories() -> Vec<Category> {
     ]
 }
 
+fn deserialize_members<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    Ok(raw.into_iter().map(|key| identity_key(&key)).collect())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Category {
     pub(crate) id: i32,
@@ -96,6 +108,7 @@ pub(crate) struct Category {
     pub(crate) color: usize,
     pub(crate) glyph: usize,
     rule: Option<ExtensionRule>,
+    #[serde(default, deserialize_with = "deserialize_members")]
     members: BTreeSet<String>,
 }
 
@@ -139,6 +152,11 @@ impl Category {
             .map_or_else(String::new, ExtensionRule::label)
     }
 
+    #[cfg(test)]
+    pub(crate) fn normalize_members(&mut self) {
+        self.members = self.members.iter().map(|key| identity_key(key)).collect();
+    }
+
     pub(crate) fn change_rule(&mut self, rule: Option<ExtensionRule>, current_entries: &[Entry]) {
         if let Some(previous) = self.rule.as_ref().filter(|_| rule.is_none()) {
             self.members.extend(
@@ -146,7 +164,7 @@ impl Category {
                     .iter()
                     .map(|entry| &entry.file)
                     .filter(|file| previous.matches(&file.extension))
-                    .filter_map(|file| file.identity.clone()),
+                    .filter_map(|file| file.identity.as_deref().map(identity_key)),
             );
         }
         self.rule = rule;
@@ -157,18 +175,41 @@ impl Category {
             rule.matches(&file.extension)
         } else {
             file.identity
-                .as_ref()
-                .is_some_and(|key| self.members.contains(key))
+                .as_deref()
+                .is_some_and(|key| self.members.contains(&identity_key(key)))
         }
     }
 
     pub(crate) fn add(&mut self, key: &str) -> bool {
-        self.is_manual() && self.members.insert(key.to_owned())
+        self.is_manual() && self.members.insert(identity_key(key))
     }
 
     pub(crate) fn remove(&mut self, key: &str) -> bool {
-        self.is_manual() && self.members.remove(key)
+        if !self.is_manual() {
+            return false;
+        }
+        let normalized_key = identity_key(key);
+        self.members.remove(&normalized_key) || self.members.remove(key)
     }
+}
+
+pub(crate) fn identity_key(identity: &str) -> String {
+    identity.to_lowercase()
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
+pub(crate) fn sanitize_display_name(name: &str) -> String {
+    name.chars().filter(|&ch| !is_bidi_control(ch)).collect()
 }
 
 pub(crate) fn normalized(text: &str) -> String {
@@ -184,13 +225,33 @@ pub(crate) fn rule_extension(text: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+fn has_word_boundary_match(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    for (offset, _) in haystack.match_indices(needle) {
+        if offset == 0 {
+            return true;
+        }
+        if let Some(previous) = haystack[..offset].chars().next_back()
+            && !previous.is_alphanumeric()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) struct FileMeta {
     pub(crate) name: String,
     pub(crate) identity: Option<String>,
-    extension: String,
+    pub(crate) path: Option<String>,
+    pub(crate) extension: String,
     searchable: String,
-    has_path: bool,
-    folder: bool,
+    pub(crate) modified: u64,
+    pub(crate) size_bytes: u64,
+    pub(crate) folder: bool,
+    pub(crate) is_script: bool,
 }
 
 impl FileMeta {
@@ -199,61 +260,72 @@ impl FileMeta {
         identity: Option<String>,
         path: Option<&str>,
         folder: bool,
+        modified: u64,
+        size_bytes: u64,
     ) -> Self {
+        let name = sanitize_display_name(&name);
         let extension = path
             .filter(|_| !folder)
             .and_then(|path| Path::new(path).extension())
             .and_then(|extension| extension.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
+        let is_script = !folder && SCRIPT_EXTENSIONS.contains(&extension.as_str());
         let searchable = normalized(&name);
         Self {
             name,
             identity,
+            path: path.map(str::to_owned),
             extension,
             searchable,
-            has_path: path.is_some(),
+            modified,
+            size_bytes,
             folder,
+            is_script,
         }
     }
 
     pub(crate) fn tile(&self) -> DesktopTile {
-        let (kind, swatch, label) = match (self.has_path, self.folder, self.extension.as_str()) {
-            (false, _, _) | (_, false, "lnk" | "url" | "exe" | "msi" | "appref-ms") => {
-                (TileKind::Shell, 0, "")
-            }
-            (_, true, _) => {
-                let swatch = self.searchable.bytes().fold(0u32, |hash, byte| {
-                    hash.wrapping_mul(31).wrapping_add(u32::from(byte))
-                }) % 6;
-                (TileKind::Folder, swatch as i32, "")
-            }
-            (_, false, extension @ ("zip" | "zipx" | "cab")) => (TileKind::Archive, 4, extension),
-            (_, false, "rar") => (TileKind::Archive, 5, "RAR"),
-            (_, false, "7z") => (TileKind::Archive, 1, "7Z"),
-            (_, false, extension @ ("tar" | "tgz" | "tbz" | "tbz2" | "txz" | "tzst")) => {
-                (TileKind::Archive, 2, extension)
-            }
-            (_, false, extension @ ("gz" | "bz2" | "xz" | "zst" | "lz4")) => {
-                (TileKind::Archive, 0, extension)
-            }
-            (_, false, extension) => {
-                let (swatch, label) = match extension {
-                    "pdf" => (5, "PDF"),
-                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" => (1, extension),
-                    "xlsx" | "xls" | "csv" => (
-                        2,
-                        if extension == "xlsx" {
-                            "XLS"
-                        } else {
-                            extension
-                        },
-                    ),
-                    _ => (0, extension),
-                };
-                (TileKind::Paper, swatch, label)
-            }
-        };
+        let (kind, swatch, label) =
+            match (self.path.is_some(), self.folder, self.extension.as_str()) {
+                (false, _, _) | (_, false, "lnk" | "url" | "exe" | "msi" | "appref-ms") => {
+                    (TileKind::Shell, 0, "")
+                }
+                (_, true, _) => {
+                    let swatch = self.searchable.bytes().fold(0u32, |hash, byte| {
+                        hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+                    }) % 6;
+                    (TileKind::Folder, swatch as i32, "")
+                }
+                (_, false, extension @ ("zip" | "zipx" | "cab")) => {
+                    (TileKind::Archive, 4, extension)
+                }
+                (_, false, "rar") => (TileKind::Archive, 5, "RAR"),
+                (_, false, "7z") => (TileKind::Archive, 1, "7Z"),
+                (_, false, extension @ ("tar" | "tgz" | "tbz" | "tbz2" | "txz" | "tzst")) => {
+                    (TileKind::Archive, 2, extension)
+                }
+                (_, false, extension @ ("gz" | "bz2" | "xz" | "zst" | "lz4")) => {
+                    (TileKind::Archive, 0, extension)
+                }
+                (_, false, extension) if self.is_script => (TileKind::Paper, 5, extension),
+                (_, false, extension) => {
+                    let (swatch, label) = match extension {
+                        "pdf" => (5, "PDF"),
+                        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" => (1, extension),
+                        "xlsx" | "xls" | "csv" => (
+                            2,
+                            if extension == "xlsx" {
+                                "XLS"
+                            } else {
+                                extension
+                            },
+                        ),
+                        _ => (0, extension),
+                    };
+                    (TileKind::Paper, swatch, label)
+                }
+            };
         let badge = label
             .chars()
             .take(4)
@@ -268,8 +340,48 @@ impl FileMeta {
         }
     }
 
+    /// Higher score indicates a stronger match:
+    /// exact (100) > prefix (75) > word-boundary (50) > substring (25) > extension (15/10).
+    /// Returns `Some(0)` when `terms` is empty.
+    pub(crate) fn search_score(&self, terms: &[&str]) -> Option<u32> {
+        if terms.is_empty() {
+            return Some(0);
+        }
+        let mut total = 0u32;
+        for &term in terms {
+            if term.is_empty() {
+                continue;
+            }
+            let score = if self.searchable == term {
+                100
+            } else if self.searchable.starts_with(term) {
+                75
+            } else if has_word_boundary_match(&self.searchable, term) {
+                50
+            } else if self.searchable.contains(term) {
+                25
+            } else {
+                let ext_term = term.trim_start_matches('.');
+                if !ext_term.is_empty() && !self.extension.is_empty() {
+                    if self.extension == ext_term {
+                        15
+                    } else if self.extension.contains(ext_term) {
+                        10
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            };
+            total = total.saturating_add(score);
+        }
+        Some(total)
+    }
+
+    #[cfg(test)]
     pub(crate) fn matches_terms(&self, terms: &[&str]) -> bool {
-        terms.iter().all(|term| self.searchable.contains(term))
+        self.search_score(terms).is_some()
     }
 }
 
@@ -281,9 +393,67 @@ pub(crate) struct Entry {
     pub(crate) icon_border_removed: bool,
 }
 
+/// Sorts entry indices according to `sort_order`:
+/// `0` = Explorer (original index order),
+/// `1` = Name A-Z (`searchable`),
+/// `2` = Folders first then Name,
+/// `3` = Date modified newest first (tie-break by Name).
+pub(crate) fn sort_indices(entries: &[Entry], indices: &mut [usize], sort_order: i32) {
+    match sort_order {
+        1 => indices.sort_by(|&a, &b| {
+            entries[a]
+                .file
+                .searchable
+                .cmp(&entries[b].file.searchable)
+                .then_with(|| a.cmp(&b))
+        }),
+        2 => indices.sort_by(|&a, &b| {
+            entries[b]
+                .file
+                .folder
+                .cmp(&entries[a].file.folder)
+                .then_with(|| entries[a].file.searchable.cmp(&entries[b].file.searchable))
+                .then_with(|| a.cmp(&b))
+        }),
+        3 => indices.sort_by(|&a, &b| {
+            entries[b]
+                .file
+                .modified
+                .cmp(&entries[a].file.modified)
+                .then_with(|| entries[a].file.searchable.cmp(&entries[b].file.searchable))
+                .then_with(|| a.cmp(&b))
+        }),
+        _ => indices.sort_unstable(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_entry(
+        name: &str,
+        path: Option<&str>,
+        folder: bool,
+        modified: u64,
+        size_bytes: u64,
+    ) -> Entry {
+        let file = FileMeta::new(
+            name.into(),
+            path.map(str::to_owned),
+            path,
+            folder,
+            modified,
+            size_bytes,
+        );
+        Entry {
+            tile: file.tile(),
+            file,
+            icon_requested: false,
+            original_icon: slint::Image::default(),
+            icon_border_removed: false,
+        }
+    }
 
     #[test]
     fn hidden_extensions_and_folder_names_are_classified_by_shell_metadata() {
@@ -292,12 +462,16 @@ mod tests {
             None,
             Some("C:\\Desktop\\เอกสาร.PDF"),
             false,
+            100,
+            2048,
         );
         let folder = FileMeta::new(
             "archive.pdf".into(),
             None,
             Some("C:\\Desktop\\archive.pdf"),
             true,
+            200,
+            0,
         );
         let defaults = default_categories();
         assert!(defaults[0].contains(&pdf));
@@ -305,7 +479,7 @@ mod tests {
         assert!(pdf.matches_terms(&["เอกสาร"]));
         assert_eq!(pdf.tile().badge, "PDF");
         assert_eq!(folder.tile().kind, TileKind::Folder);
-        let shortcut = FileMeta::new("Studio".into(), None, Some("Studio.lnk"), false);
+        let shortcut = FileMeta::new("Studio".into(), None, Some("Studio.lnk"), false, 0, 0);
         assert_eq!(shortcut.tile().kind, TileKind::Shell);
     }
 
@@ -319,18 +493,18 @@ mod tests {
             ("Backup.tar.gz", "GZ"),
             ("Backup.CAB", "CAB"),
         ] {
-            let tile = FileMeta::new("Backup".into(), None, Some(path), false).tile();
+            let tile = FileMeta::new("Backup".into(), None, Some(path), false, 0, 0).tile();
             assert_eq!(tile.kind, TileKind::Archive);
             assert_eq!(tile.badge, badge);
         }
-        let folder = FileMeta::new("Backup.zip".into(), None, Some("Backup.zip"), true);
+        let folder = FileMeta::new("Backup.zip".into(), None, Some("Backup.zip"), true, 0, 0);
         assert_eq!(folder.tile().kind, TileKind::Folder);
     }
 
     #[test]
     fn duplicate_display_names_do_not_share_membership() {
-        let first = FileMeta::new("Report".into(), Some("personal".into()), None, false);
-        let second = FileMeta::new("Report".into(), Some("public".into()), None, false);
+        let first = FileMeta::new("Report".into(), Some("personal".into()), None, false, 0, 0);
+        let second = FileMeta::new("Report".into(), Some("public".into()), None, false, 0, 0);
         let mut work = Category::new(3, "Work".into(), 0, 0, None);
         assert!(work.add("personal"));
         assert!(work.contains(&first));
@@ -339,11 +513,12 @@ mod tests {
 
     #[test]
     fn search_uses_prepared_unicode_names_and_every_term() {
-        let file = FileMeta::new("เอกสาร Cafe\u{301}.PDF".into(), None, None, false);
+        let file = FileMeta::new("เอกสาร Cafe\u{301}.PDF".into(), None, None, false, 0, 0);
         let query = normalized("  CAFÉ เอกสาร ");
         assert!(file.matches_terms(&query.split_whitespace().collect::<Vec<_>>()));
         assert!(!file.matches_terms(&["café", "other"]));
     }
+
     #[test]
     fn rules_accept_dot_and_uppercase_and_reject_non_extensions() {
         assert_eq!(rule_extension(" .PDF "), Some("pdf".into()));
@@ -363,6 +538,8 @@ mod tests {
             Some("previous".into()),
             Some("note.txt"),
             false,
+            0,
+            0,
         );
         category.add("previous");
         let matched = FileMeta::new(
@@ -370,6 +547,8 @@ mod tests {
             Some("matched".into()),
             Some("report.pdf"),
             false,
+            0,
+            0,
         );
         let entries = [Entry {
             tile: matched.tile(),
@@ -385,5 +564,163 @@ mod tests {
         assert!(category.is_manual());
         assert!(category.contains(&previous));
         assert!(category.contains(&entries[0].file));
+    }
+
+    #[test]
+    fn sanitize_display_name_strips_bidi_control_characters() {
+        let spoofed = "invoice_\u{202E}fdp.exe\u{202C}\u{2066}x\u{2069}\u{200E}\u{200F}\u{061C}";
+        assert_eq!(sanitize_display_name(spoofed), "invoice_fdp.exex");
+
+        let meta = FileMeta::new(
+            "report\u{202E}txt.bat".into(),
+            None,
+            Some("C:\\Desktop\\report.bat"),
+            false,
+            0,
+            0,
+        );
+        assert_eq!(meta.name, "reporttxt.bat");
+        assert_eq!(meta.tile().name, "reporttxt.bat");
+    }
+
+    #[test]
+    fn search_matches_hidden_extensions_and_ranks_by_relevance() {
+        let exact = FileMeta::new("report".into(), None, Some("C:\\report.txt"), false, 0, 0);
+        let prefix = FileMeta::new(
+            "report_2026".into(),
+            None,
+            Some("C:\\report_2026.txt"),
+            false,
+            0,
+            0,
+        );
+        let word = FileMeta::new(
+            "annual-report".into(),
+            None,
+            Some("C:\\annual-report.txt"),
+            false,
+            0,
+            0,
+        );
+        let substring = FileMeta::new(
+            "autoreport".into(),
+            None,
+            Some("C:\\autoreport.txt"),
+            false,
+            0,
+            0,
+        );
+        let ext_only = FileMeta::new("เอกสาร".into(), None, Some("C:\\เอกสาร.PDF"), false, 0, 0);
+        let xlsx_hidden =
+            FileMeta::new("Budget".into(), None, Some("C:\\Budget.xlsx"), false, 0, 0);
+
+        assert_eq!(exact.search_score(&[]), Some(0));
+        let exact_score = exact.search_score(&["report"]).unwrap();
+        let prefix_score = prefix.search_score(&["report"]).unwrap();
+        let word_score = word.search_score(&["report"]).unwrap();
+        let sub_score = substring.search_score(&["report"]).unwrap();
+        assert!(exact_score > prefix_score);
+        assert!(prefix_score > word_score);
+        assert!(word_score > sub_score);
+
+        // Hidden extensions match both "pdf" and ".pdf" and rank below name substring matches.
+        let ext_score = ext_only.search_score(&["pdf"]).unwrap();
+        assert!(sub_score > ext_score);
+        assert!(ext_only.matches_terms(&["pdf"]));
+        assert!(ext_only.matches_terms(&[".pdf"]));
+        assert!(xlsx_hidden.matches_terms(&["budget", "xlsx"]));
+        assert!(!xlsx_hidden.matches_terms(&["."]));
+    }
+
+    #[test]
+    fn category_membership_is_case_insensitive_including_legacy_json() {
+        let mut category = Category::new(3, "Work".into(), 0, 0, None);
+        assert!(category.add("C:\\Users\\Alice\\Desktop\\Report.PDF"));
+        assert!(!category.add("c:\\users\\alice\\desktop\\report.pdf"));
+
+        let file = FileMeta::new(
+            "Report".into(),
+            Some("c:\\USERS\\alice\\Desktop\\REPORT.pdf".into()),
+            Some("c:\\USERS\\alice\\Desktop\\REPORT.pdf"),
+            false,
+            0,
+            0,
+        );
+        assert!(category.contains(&file));
+        assert!(category.remove("C:\\USERS\\ALICE\\DESKTOP\\REPORT.PDF"));
+        assert!(!category.contains(&file));
+
+        // Legacy preferences.json with mixed-case member keys deserializes normalized.
+        let legacy_json = r#"{"id":4,"name":"Legacy","color":0,"glyph":0,"rule":null,"members":["C:\\Users\\Alice\\Desktop\\Legacy.DOCX"]}"#;
+        let mut legacy: Category = serde_json::from_str(legacy_json).unwrap();
+        let legacy_file = FileMeta::new(
+            "Legacy".into(),
+            Some("c:\\users\\alice\\desktop\\legacy.docx".into()),
+            Some("c:\\users\\alice\\desktop\\legacy.docx"),
+            false,
+            0,
+            0,
+        );
+        assert!(legacy.contains(&legacy_file));
+        legacy.normalize_members();
+        assert!(legacy.contains(&legacy_file));
+    }
+
+    #[test]
+    fn scripts_get_warning_swatch_and_shell_executables_stay_shell_tiles() {
+        for ext in SCRIPT_EXTENSIONS {
+            let path = format!("C:\\Desktop\\run.{ext}");
+            let meta = FileMeta::new("run".into(), None, Some(&path), false, 0, 0);
+            assert!(meta.is_script, "expected is_script for .{ext}");
+            let tile = meta.tile();
+            assert_eq!(tile.kind, TileKind::Paper);
+            assert_eq!(tile.swatch, 5);
+            assert_eq!(tile.badge, ext.to_ascii_uppercase());
+        }
+
+        for ext in ["lnk", "url", "exe", "msi", "appref-ms"] {
+            let path = format!("C:\\Desktop\\app.{ext}");
+            let meta = FileMeta::new("app".into(), None, Some(&path), false, 0, 0);
+            assert!(!meta.is_script, "expected non-script for .{ext}");
+            assert_eq!(meta.tile().kind, TileKind::Shell);
+        }
+
+        let folder = FileMeta::new(
+            "run.ps1".into(),
+            None,
+            Some("C:\\Desktop\\run.ps1"),
+            true,
+            0,
+            0,
+        );
+        assert!(!folder.is_script);
+        assert_eq!(folder.tile().kind, TileKind::Folder);
+    }
+
+    #[test]
+    fn sort_indices_supports_explorer_name_folders_first_and_modified_desc() {
+        let entries = [
+            test_entry("zeta.txt", Some("C:\\zeta.txt"), false, 300, 10),
+            test_entry("Beta", Some("C:\\Beta"), true, 100, 0),
+            test_entry("alpha.txt", Some("C:\\alpha.txt"), false, 500, 20),
+            test_entry("AlphaDir", Some("C:\\AlphaDir"), true, 500, 0),
+        ];
+
+        // 1: Name A-Z
+        let mut indices = vec![0, 1, 2, 3];
+        sort_indices(&entries, &mut indices, 1);
+        assert_eq!(indices, vec![2, 3, 1, 0]);
+
+        // 0: Explorer (original index order)
+        sort_indices(&entries, &mut indices, 0);
+        assert_eq!(indices, vec![0, 1, 2, 3]);
+
+        // 2: Folders first then Name
+        sort_indices(&entries, &mut indices, 2);
+        assert_eq!(indices, vec![3, 1, 2, 0]);
+
+        // 3: Date modified newest first, tie-break by Name
+        sort_indices(&entries, &mut indices, 3);
+        assert_eq!(indices, vec![2, 3, 0, 1]);
     }
 }

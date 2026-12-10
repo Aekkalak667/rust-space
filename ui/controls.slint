@@ -25,6 +25,7 @@ export component Action inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> active;
     in property <bool> primary;
+    in property <bool> destructive;
     in property <bool> quiet;
     in property <bool> motion: true;
     in property <int> label-size: 14;
@@ -41,9 +42,13 @@ export component Action inherits Rectangle {
     border-radius: 9px;
     border-width: keyboard.has-focus ? 1px : 0px;
     border-color: palette.accent;
-    background: primary ? palette.primary
-        : active ? palette.selection
-        : hit.has-hover || hit.pressed ? palette.hover
+    background: destructive ? (quiet
+        ? (hit.pressed ? #8e2c44 : hit.has-hover ? #aa3854 : transparent)
+        : (hit.pressed ? #8e2c44 : hit.has-hover ? #c24262 : #aa3854))
+        : primary ? (hit.pressed ? palette.primary.darker(0.12) : hit.has-hover ? palette.primary.brighter(0.10) : palette.primary)
+        : active ? (hit.pressed ? palette.selection.darker(0.08) : hit.has-hover ? palette.selection.brighter(0.08) : palette.selection)
+        : hit.pressed ? palette.hover.darker(0.08)
+        : hit.has-hover ? palette.hover
         : quiet ? transparent : palette.control;
     opacity: enabled ? 1 : 0.52;
     accessible-role: button;
@@ -55,6 +60,7 @@ export component Action inherits Rectangle {
         width: parent.width;
         height: parent.height;
         enabled: root.enabled;
+        focus-on-click: false;
         key-pressed(event) => {
             if (event.text == Key.Return || event.text == " ") {
                 root.clicked();
@@ -66,17 +72,21 @@ export component Action inherits Rectangle {
             x: root.text == "" ? (parent.width - self.width) / 2 : 10px;
             y: (parent.height - self.height) / 2;
             width: root.icon-size; height: self.width; drawing: root.drawing;
-            ink: root.active ? root.palette.accent : root.palette.ink;
+            ink: root.destructive ? (root.quiet && !hit.has-hover && !hit.pressed ? root.palette.error : #ffffff)
+                : root.primary ? #ffffff
+                : root.active ? root.palette.accent : root.palette.ink;
         }
         if root.text != "" : Text {
             width: max(1px, parent.width - self.x - (root.trailing-icon != "" && root.align-start ? 32px : 5px));
             x: root.drawing != "" ? 37px : root.align-start ? 12px : 5px;
             height: parent.height;
             text: root.text;
-            color: root.primary ? #ffffff : root.active ? root.palette.accent : root.palette.ink;
+            color: root.destructive ? (root.quiet && !hit.has-hover && !hit.pressed ? root.palette.error : #ffffff)
+                : root.primary ? #ffffff
+                : root.active ? root.palette.accent : root.palette.ink;
             font-size: root.label-size * Typography.scale * 1px;
             font-family: root.symbol-font ? "Segoe UI Symbol" : "";
-            font-weight: 620;
+            font-weight: 600;
             horizontal-alignment: root.align-start || root.drawing != "" ? left : center;
             vertical-alignment: center;
             overflow: elide;
@@ -86,7 +96,9 @@ export component Action inherits Rectangle {
             y: root.symbol-font ? 4px : (parent.height - self.height) / 2;
             width: root.symbol-font ? 11px : 17px; height: self.width;
             drawing: root.trailing-icon;
-            ink: root.active ? root.palette.accent : root.palette.muted;
+            ink: root.destructive ? (root.quiet && !hit.has-hover && !hit.pressed ? root.palette.error : #ffffff)
+                : root.primary ? #ffffff
+                : root.active ? root.palette.accent : root.palette.muted;
             transform-rotation: root.trailing-rotation;
             animate transform-rotation { duration: root.motion ? 135ms : 0ms; easing: ease-out; }
         }
@@ -108,31 +120,29 @@ export component ChoiceRow inherits Rectangle {
     callback toggle();
     callback choose(int);
 
-    height: 64px + (expanded ? choices.length * 34px + 4px : 0px);
+    height: 54px + (expanded ? choices.length * 34px + 4px : 0px);
     background: palette.sidebar;
     border-radius: 11px;
     private property <length> field-width: min(193px, max(100px, self.width * 0.49));
 
     Text {
-        x: 12px; width: max(1px, parent.width - root.field-width - 38px); height: 64px;
+        x: 12px; width: max(1px, parent.width - root.field-width - 38px); height: 54px;
         text: root.label; color: root.palette.ink; font-size: 14px * Typography.scale;
-        font-weight: 650; vertical-alignment: center; overflow: elide;
+        font-weight: 600; vertical-alignment: center; overflow: elide;
     }
     Action {
-        x: parent.width - root.field-width - 12px; y: 11px;
-        width: root.field-width; height: 42px;
+        x: parent.width - root.field-width - 12px; y: 8px;
+        width: root.field-width; height: 38px;
         palette: root.palette; motion: root.motion;
         active: root.expanded;
         text: root.choices[root.value]; description: root.label + " · " + self.text;
+        trailing-icon: Icons.chevron;
+        trailing-rotation: root.expanded ? 180deg : 0deg;
         align-start: true; label-size: 13;
         clicked => { root.toggle(); }
     }
-    ControlIcon {
-        x: parent.width - 33px; y: 25px; width: 13px; height: 13px;
-        drawing: Icons.chevron; ink: root.palette.muted;
-    }
     if root.expanded : Rectangle {
-        x: parent.width - root.field-width - 12px; y: 55px;
+        x: parent.width - root.field-width - 12px; y: 50px;
         width: root.field-width; height: root.choices.length * 34px + 4px;
         border-radius: 9px; background: root.palette.control;
         for option[index] in root.choices : Action {
@@ -160,7 +170,10 @@ export component ScrollThumb inherits Rectangle {
         width: 6px;
         height: min(parent.height, max(23px, parent.height * root.visible-height / max(1px, root.content-height)));
         border-radius: 3px;
-        background: root.palette.accent.transparentize(hit.has-hover || hit.pressed ? 0.23 : 0.50);
+        background: hit.has-hover || hit.pressed
+            ? root.palette.accent.transparentize(0.20)
+            : root.palette.muted.transparentize(0.60);
+        animate background { duration: 120ms; easing: ease-out; }
     }
     grip := Rectangle {
         width: 0px;
@@ -210,6 +223,7 @@ export component CategoryRow inherits Rectangle {
         width: parent.width;
         height: parent.height;
         enabled: root.enabled;
+        focus-on-click: false;
         key-pressed(event) => {
             if (root.manageable && event.text == Key.F10 && event.modifiers.shift) {
                 root.open-options();
@@ -222,7 +236,7 @@ export component CategoryRow inherits Rectangle {
             return reject;
         }
         Rectangle {
-            x: root.compact ? (root.show-options ? 2px : (parent.width - self.width) / 2) : 9px;
+            x: root.compact ? (parent.width - self.width) / 2 : 9px;
             y: (parent.height - self.height) / 2;
             width: 18px;
             height: 18px;
@@ -239,15 +253,15 @@ export component CategoryRow inherits Rectangle {
                 text: root.symbol;
                 font-family: "Segoe UI Symbol";
                 font-size: 12px;
-                font-weight: 650;
+                font-weight: 600;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
         }
 
         if !root.compact : Text {
-            x: 38px;
-            width: max(1px, parent.width - (root.show-options ? 97px : 71px));
+            x: 36px;
+            width: max(1px, parent.width - 74px);
             height: parent.height;
             text: root.name;
             color: root.active ? root.palette.accent : root.palette.ink;
@@ -257,7 +271,7 @@ export component CategoryRow inherits Rectangle {
         }
 
         if !root.compact : Text {
-            x: parent.width - (root.show-options ? 65px : 36px);
+            x: parent.width - 33px;
             width: 27px;
             height: parent.height;
             text: root.count;
@@ -265,6 +279,8 @@ export component CategoryRow inherits Rectangle {
             font-size: 11px * Typography.scale;
             horizontal-alignment: right;
             vertical-alignment: center;
+            opacity: root.show-options ? 0 : 1;
+            animate opacity { duration: root.motion ? 110ms : 0ms; easing: ease-out; }
         }
         pointer := TouchArea {
             enabled: root.enabled;
@@ -277,14 +293,14 @@ export component CategoryRow inherits Rectangle {
             }
         }
         options := Action {
-            x: parent.width - self.width - (root.compact ? 1px : 4px);
+            x: parent.width - 33px;
             y: (parent.height - self.height) / 2;
-            width: root.compact ? 21px : 27px; height: 28px;
-            visible: root.manageable;
-            enabled: root.enabled && root.manageable;
+            width: 27px; height: 28px;
+            visible: root.manageable && !root.compact;
+            enabled: root.enabled && root.manageable && !root.compact;
             opacity: root.show-options ? 1 : 0;
             animate opacity { duration: root.motion ? 110ms : 0ms; easing: ease-out; }
-            drawing: Icons.more; icon-size: root.compact ? 15px : 18px;
+            drawing: Icons.more; icon-size: 18px;
             description: root.menu-description;
             palette: root.palette; quiet: true; active: root.menu-open; motion: root.motion;
             clicked => { root.open-options(); }

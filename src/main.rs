@@ -12,7 +12,7 @@ mod wallpaper;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     ops::Range,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -25,7 +25,7 @@ use slint::{
     PhysicalSize, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
 };
 
-use catalog::{ALL, Category, Entry, ExtensionRule, FIRST_CUSTOM, PALETTE};
+use catalog::{ALL, Category, Entry, ExtensionRule, FIRST_CUSTOM, FileMeta, PALETTE};
 use desktop::{Command, Event, ShellSender};
 use hotkey::Hotkey;
 use panel_model::{Move, Visibility, move_selection};
@@ -41,9 +41,97 @@ const GLYPHS: [&str; 36] = [
 ];
 const MAX_ICON_CACHE: usize = 12 * 1024 * 1024;
 const MAX_ICON_COUNT: usize = 256;
+const ICON_DEBOUNCE_MS: u64 = 60;
 
 thread_local! {
     static APPLICATION: RefCell<Weak<Application>> = const { RefCell::new(Weak::new()) };
+}
+
+type IconCacheKey = (String, i32);
+
+struct CachedIcon {
+    original: Image,
+    reduced: Option<Image>,
+    border_removed: bool,
+    base_bytes: usize,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct IconCache {
+    entries: HashMap<IconCacheKey, CachedIcon>,
+    order: VecDeque<IconCacheKey>,
+    bytes: usize,
+}
+
+impl IconCache {
+    fn peek(&self, key: &IconCacheKey) -> Option<&CachedIcon> {
+        self.entries.get(key)
+    }
+
+    fn touch(&mut self, key: &IconCacheKey) {
+        if let Some(pos) = self.order.iter().position(|existing| existing == key)
+            && let Some(item) = self.order.remove(pos)
+        {
+            self.order.push_back(item);
+        }
+    }
+
+    fn get_and_touch(&mut self, key: &IconCacheKey) -> Option<&CachedIcon> {
+        if self.entries.contains_key(key) {
+            self.touch(key);
+            self.entries.get(key)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: IconCacheKey, value: CachedIcon) -> Vec<IconCacheKey> {
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+            if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
+                self.order.remove(pos);
+            }
+        }
+        self.bytes = self.bytes.saturating_add(value.bytes);
+        self.entries.insert(key.clone(), value);
+        self.order.push_back(key);
+        self.evict_over_budget(MAX_ICON_COUNT, MAX_ICON_CACHE)
+    }
+
+    fn set_reduced(&mut self, key: &IconCacheKey, reduced: Option<Image>) -> Vec<IconCacheKey> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            let next_bytes = if reduced.is_some() {
+                entry.base_bytes.saturating_mul(2)
+            } else {
+                entry.base_bytes
+            };
+            self.bytes = self
+                .bytes
+                .saturating_sub(entry.bytes)
+                .saturating_add(next_bytes);
+            entry.bytes = next_bytes;
+            entry.reduced = reduced;
+            self.touch(key);
+            self.evict_over_budget(MAX_ICON_COUNT, MAX_ICON_CACHE)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn evict_over_budget(&mut self, max_count: usize, max_bytes: usize) -> Vec<IconCacheKey> {
+        let mut evicted = Vec::new();
+        while self.entries.len() > max_count || self.bytes > max_bytes {
+            let Some(old_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&old_key) {
+                self.bytes = self.bytes.saturating_sub(old.bytes);
+                evicted.push(old_key);
+            }
+        }
+        evicted
+    }
 }
 
 #[derive(Default)]
@@ -59,8 +147,9 @@ struct Session {
     generation: u64,
     request_serial: u64,
     opening: Option<u64>,
-    cache: VecDeque<(usize, usize)>,
-    cache_bytes: usize,
+    deleting: Option<u64>,
+    icon_cache: IconCache,
+    icon_edge: i32,
 }
 
 #[derive(Default)]
@@ -76,21 +165,158 @@ struct Application {
     preferences_path: Option<PathBuf>,
     session: RefCell<Session>,
     rendered_tiles: Rc<VecModel<DesktopTile>>,
+    categories_model: Rc<VecModel<CategoryTile>>,
+    targets_model: Rc<VecModel<CategoryTile>>,
     shell: ShellSender,
     wallpaper: Sender<wallpaper::Request>,
     wallpaper_state: RefCell<WallpaperState>,
     wallpaper_timer: Timer,
+    icon_debounce_timer: Timer,
+    message_timer: Timer,
     viewport_pending: Cell<bool>,
+    picker_open: Cell<bool>,
+    focus_hook_attached: Cell<bool>,
     previewed_theme: Cell<i32>,
+    previewed_imported: Cell<i32>,
+    preview_generation: Cell<u64>,
     inspected_icon: RefCell<Option<String>>,
+}
+
+fn sync_vec_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    let existing = model.row_count();
+    let next_len = rows.len();
+    let common = existing.min(next_len);
+    let mut iter = rows.into_iter();
+    for (row, item) in iter.by_ref().take(common).enumerate() {
+        if model.row_data(row).as_ref() != Some(&item) {
+            model.set_row_data(row, item);
+        }
+    }
+    for item in iter {
+        model.push(item);
+    }
+    while model.row_count() > next_len {
+        model.remove(model.row_count() - 1);
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn is_executable_file(file: &FileMeta) -> bool {
+    !file.folder
+        && (file.is_script
+            || matches!(
+                file.extension.as_str(),
+                "exe" | "lnk" | "msi" | "msc" | "appref-ms"
+            ))
+}
+
+fn format_tile_detail(file: &FileMeta) -> String {
+    let clean_path = file.path.as_deref().map(catalog::sanitize_display_name);
+    if file.folder {
+        match clean_path {
+            Some(path) if !path.is_empty() => format!("{} — {}", file.name, path),
+            _ => file.name.clone(),
+        }
+    } else {
+        let mut meta = String::new();
+        if !file.extension.is_empty() {
+            meta.push_str(&file.extension.to_ascii_uppercase());
+        }
+        if file.size_bytes > 0 {
+            if !meta.is_empty() {
+                meta.push_str(" · ");
+            }
+            meta.push_str(&format_size(file.size_bytes));
+        }
+        match (meta.is_empty(), clean_path) {
+            (false, Some(path)) if !path.is_empty() => {
+                format!("{} ({}) — {}", file.name, meta, path)
+            }
+            (false, _) => format!("{} ({})", file.name, meta),
+            (true, Some(path)) if !path.is_empty() => format!("{} — {}", file.name, path),
+            (true, _) => file.name.clone(),
+        }
+    }
+}
+
+fn build_tile(file: &FileMeta) -> DesktopTile {
+    let mut tile = file.tile();
+    tile.detail = format_tile_detail(file).into();
+    tile.has_path = file.path.is_some();
+    tile.is_folder = file.folder;
+    tile.is_exec = is_executable_file(file);
+    tile
+}
+
+fn is_icon_reduced(reduced_icons: &BTreeSet<String>, identity: &str) -> bool {
+    let key = catalog::identity_key(identity);
+    reduced_icons.contains(&key) || reduced_icons.contains(identity)
+}
+
+fn clear_evicted_entries(
+    entries: &mut [Entry],
+    evicted: &[IconCacheKey],
+    current_edge: i32,
+    keep_index: Option<usize>,
+) -> Vec<usize> {
+    if evicted.is_empty() {
+        return Vec::new();
+    }
+    let mut cleared = Vec::new();
+    for (entry_index, entry) in entries.iter_mut().enumerate() {
+        if keep_index == Some(entry_index) || !entry.tile.has_icon {
+            continue;
+        }
+        let Some(identity) = entry.file.identity.as_deref() else {
+            continue;
+        };
+        let key = catalog::identity_key(identity);
+        if evicted
+            .iter()
+            .any(|(evicted_key, evicted_edge)| *evicted_edge == current_edge && *evicted_key == key)
+        {
+            entry.tile.icon = Image::default();
+            entry.original_icon = Image::default();
+            entry.icon_border_removed = false;
+            entry.tile.has_icon = false;
+            entry.icon_requested = false;
+            cleared.push(entry_index);
+        }
+    }
+    cleared
 }
 
 impl Application {
     fn new(panel: Panel, shell: ShellSender, wallpaper: Sender<wallpaper::Request>) -> Rc<Self> {
         let preferences_path = Preferences::path();
-        let preferences = Preferences::load(preferences_path.as_deref());
+        let mut preferences = Preferences::load(preferences_path.as_deref());
+        preferences.start_with_windows = native::start_with_windows_enabled();
+        preferences.reduced_icons = preferences
+            .reduced_icons
+            .iter()
+            .map(|key| catalog::identity_key(key))
+            .collect();
         let rendered_tiles = Rc::new(VecModel::default());
+        let categories_model = Rc::new(VecModel::default());
+        let targets_model = Rc::new(VecModel::default());
         panel.set_tiles(ModelRc::from(rendered_tiles.clone()));
+        panel.set_categories(ModelRc::from(categories_model.clone()));
+        panel.set_targets(ModelRc::from(targets_model.clone()));
         panel.set_category_glyphs(ModelRc::new(VecModel::from(
             GLYPHS
                 .into_iter()
@@ -105,10 +331,18 @@ impl Application {
             wallpaper,
             session: RefCell::default(),
             rendered_tiles,
+            categories_model,
+            targets_model,
             wallpaper_state: RefCell::default(),
             wallpaper_timer: Timer::default(),
+            icon_debounce_timer: Timer::default(),
+            message_timer: Timer::default(),
             viewport_pending: Cell::new(false),
+            picker_open: Cell::new(false),
+            focus_hook_attached: Cell::new(false),
             previewed_theme: Cell::new(0),
+            previewed_imported: Cell::new(-1),
+            preview_generation: Cell::new(0),
             inspected_icon: RefCell::default(),
         });
         APPLICATION.with_borrow_mut(|current| *current = Rc::downgrade(&app));
@@ -122,12 +356,19 @@ impl Application {
     fn bind(&self) {
         self.panel.on_dismiss(|| with_app(Self::hide));
         self.panel.on_retry(|| with_app(Self::refresh));
+        self.panel.on_refresh_desktop(|| with_app(Self::refresh));
         self.panel
-            .on_search_changed(|| with_app(|app| app.filter(true)));
+            .on_search_changed(|| with_app(|app| app.filter(true, true)));
+        self.panel
+            .on_search_in_all(|| with_app(Self::search_in_all));
+        self.panel
+            .on_sort_changed(|order| with_app(|app| app.change_sort(order)));
         self.panel
             .on_navigate(|direction| with_app(|app| app.navigate(direction)));
         self.panel
             .on_activate(|index| with_app(|app| app.activate(index)));
+        self.panel
+            .on_tile_action(|index, action| with_app(|app| app.tile_action(index, &action)));
         self.panel
             .on_inspect_icon(|index| with_app(|app| app.inspect_icon(index)));
         self.panel
@@ -140,15 +381,38 @@ impl Application {
             with_app(|app| app.preview_imported_wallpaper(index))
         });
         self.panel
+            .on_delete_imported_wallpaper(|id| with_app(|app| app.delete_imported_wallpaper(id)));
+        self.panel
             .on_category_changed(|id| with_app(|app| app.select_category(id)));
         self.panel
             .on_visible_icons(|| with_app(Self::schedule_viewport));
-        self.panel
-            .on_clear_dialog_error(|| with_app(|app| app.panel.set_dialog_error("".into())));
+        self.panel.on_clear_dialog_error(|| {
+            with_app(|app| {
+                app.panel.set_dialog_error("".into());
+                app.panel.set_dialog_status("".into());
+                let clear_selection = {
+                    let mut session = app.session.borrow_mut();
+                    if app.panel.get_dialog() == 0
+                        && !session.select_mode
+                        && !session.selection.is_empty()
+                    {
+                        session.selection.clear();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if clear_selection {
+                    app.sync_selection();
+                }
+            })
+        });
         self.panel
             .on_selection_toggled(|| with_app(Self::toggle_selection));
         self.panel
             .on_select_visible(|| with_app(Self::select_visible));
+        self.panel
+            .on_remove_from_category(|| with_app(Self::remove_selected_from_category));
         self.panel.on_start_import(|| with_app(Self::start_import));
         self.panel
             .on_finish_import(|| with_app(Self::finish_import));
@@ -186,6 +450,24 @@ impl Application {
         }
     }
 
+    fn icon_edge(&self) -> i32 {
+        (45.0 * self.panel.window().scale_factor())
+            .ceil()
+            .clamp(48.0, 128.0) as i32
+    }
+
+    fn update_rendered_entry(&self, entry_index: usize) {
+        let session = self.session.borrow();
+        let rendered_slice = &session.visible[session.rendered.clone()];
+        let Some(slot) = rendered_slice.iter().position(|&vis| vis == entry_index) else {
+            return;
+        };
+        let mut tile = session.entries[entry_index].tile.clone();
+        tile.marked = session.selection.contains(&entry_index);
+        drop(session);
+        self.rendered_tiles.set_row_data(slot, tile);
+    }
+
     fn inspect_icon(&self, row: i32) {
         let session = self.session.borrow();
         let Some(entry) = usize::try_from(row)
@@ -196,10 +478,20 @@ impl Application {
         else {
             return;
         };
-        let Some(key) = &entry.file.identity else {
+        let Some(identity) = &entry.file.identity else {
             return;
         };
-        let adjusted = icon_treatment::reduce_white_plate(&entry.original_icon);
+        let key = catalog::identity_key(identity);
+        let edge = if session.icon_edge > 0 {
+            session.icon_edge
+        } else {
+            self.icon_edge()
+        };
+        let adjusted = session
+            .icon_cache
+            .peek(&(key.clone(), edge))
+            .and_then(|cached| cached.reduced.clone())
+            .or_else(|| icon_treatment::reduce_white_plate(&entry.original_icon));
         self.panel.set_inspector_name(entry.tile.name.clone());
         self.panel.set_original_icon(entry.original_icon.clone());
         self.panel.set_adjusted_icon(
@@ -211,9 +503,9 @@ impl Application {
         self.panel
             .set_icon_border_removed(entry.icon_border_removed);
         self.panel.set_reduce_icon(
-            adjusted.is_some() && self.preferences.borrow().reduced_icons.contains(key),
+            adjusted.is_some() && is_icon_reduced(&self.preferences.borrow().reduced_icons, &key),
         );
-        *self.inspected_icon.borrow_mut() = Some(key.clone());
+        *self.inspected_icon.borrow_mut() = Some(key);
         self.panel.set_dialog(4);
     }
 
@@ -221,31 +513,61 @@ impl Application {
         let Some(key) = self.inspected_icon.borrow_mut().take() else {
             return;
         };
-        if reduce {
-            self.preferences
-                .borrow_mut()
-                .reduced_icons
-                .insert(key.clone());
-        } else {
-            self.preferences.borrow_mut().reduced_icons.remove(&key);
-        }
         {
+            let mut preferences = self.preferences.borrow_mut();
+            if reduce {
+                preferences.reduced_icons.insert(key.clone());
+            } else {
+                preferences.reduced_icons.remove(&key);
+            }
+        }
+        let adjusted_icon = self.panel.get_adjusted_icon();
+        let updates = {
             let mut session = self.session.borrow_mut();
-            if let Some(entry) = session
-                .entries
-                .iter_mut()
-                .find(|entry| entry.file.identity.as_ref() == Some(&key))
+            let edge = if session.icon_edge > 0 {
+                session.icon_edge
+            } else {
+                self.icon_edge()
+            };
+            let evicted = session
+                .icon_cache
+                .set_reduced(&(key.clone(), edge), reduce.then(|| adjusted_icon.clone()));
+            let mut updated_index = None;
+            if let Some((entry_index, entry)) =
+                session.entries.iter_mut().enumerate().find(|(_, entry)| {
+                    entry
+                        .file
+                        .identity
+                        .as_deref()
+                        .is_some_and(|id| catalog::identity_key(id) == key)
+                })
                 && entry.tile.has_icon
             {
                 entry.tile.icon = if reduce {
-                    self.panel.get_adjusted_icon()
+                    adjusted_icon
                 } else {
                     entry.original_icon.clone()
                 };
+                updated_index = Some(entry_index);
             }
-        }
+            let evicted_indices =
+                clear_evicted_entries(&mut session.entries, &evicted, edge, updated_index);
+            let rendered_slice = &session.visible[session.rendered.clone()];
+            updated_index
+                .into_iter()
+                .chain(evicted_indices)
+                .filter_map(|entry_index| {
+                    let slot = rendered_slice.iter().position(|&vis| vis == entry_index)?;
+                    let mut tile = session.entries[entry_index].tile.clone();
+                    tile.marked = session.selection.contains(&entry_index);
+                    Some((slot, tile))
+                })
+                .collect::<Vec<_>>()
+        };
         self.save_preferences();
-        self.render_viewport(true);
+        for (slot, tile) in updates {
+            self.rendered_tiles.set_row_data(slot, tile);
+        }
         self.panel.invoke_close_dialog();
     }
 
@@ -268,6 +590,12 @@ impl Application {
         self.panel.set_theme_index(preferences.theme.index());
         self.panel.set_size_index(preferences.size.index());
         self.panel.set_motion_preference(preferences.motion);
+        self.panel
+            .set_auto_hide_on_blur(preferences.auto_hide_on_blur);
+        self.panel
+            .set_start_with_windows(preferences.start_with_windows);
+        self.panel
+            .set_sort_order(preferences.sort_order.clamp(0, 3));
         self.panel.set_shortcut(preferences.hotkey.as_str().into());
         self.panel.set_font_choice(preferences.font.clamp(0, 3));
         self.panel
@@ -283,6 +611,7 @@ impl Application {
 
     fn change_preferences(&self, draft: SettingsDraft) {
         let Some(hotkey) = Hotkey::parse(draft.shortcut.as_str()) else {
+            self.panel.set_dialog_status("".into());
             self.panel.set_dialog_error(
                 if draft.english {
                     "Use a shortcut such as Ctrl+Alt+K or Win+Shift+F9."
@@ -295,8 +624,14 @@ impl Application {
         };
         let shortcut = hotkey.to_string();
         let artwork = self.validated_artwork(draft.artwork);
-        if shortcut != self.preferences.borrow().hotkey {
+        let (previous_hotkey, previous_start_with_windows) = {
+            let preferences = self.preferences.borrow();
+            (preferences.hotkey.clone(), preferences.start_with_windows)
+        };
+        let hotkey_changed = shortcut != previous_hotkey;
+        if hotkey_changed {
             if !native::replace_hotkey(hotkey) {
+                self.panel.set_dialog_status("".into());
                 self.panel.set_dialog_error(
                     if draft.english {
                         "Windows could not register this shortcut. Choose another combination."
@@ -309,23 +644,47 @@ impl Application {
             }
             self.panel.set_hotkey_available(true);
         }
+        if draft.start_with_windows != previous_start_with_windows
+            && let Err(error) = native::set_start_with_windows(draft.start_with_windows)
+        {
+            eprintln!("Rust Space startup: {error}");
+            if hotkey_changed && let Some(previous) = Hotkey::parse(&previous_hotkey) {
+                let _ = native::replace_hotkey(previous);
+            }
+            self.panel.set_dialog_status("".into());
+            self.panel.set_dialog_error(
+                if draft.english {
+                    "Could not update the Windows startup setting."
+                } else {
+                    "ไม่สามารถเปลี่ยนการตั้งค่าเริ่มพร้อม Windows ได้"
+                }
+                .into(),
+            );
+            return;
+        }
         let size = WindowSize::from_index(draft.size);
-        let (resized, icon_style_changed) = {
+        let (resized, icon_style_changed, english_changed) = {
             let mut preferences = self.preferences.borrow_mut();
             let resized = preferences.size != size;
             let icon_style = draft.icon_style.clamp(0, 2);
             let icon_style_changed = preferences.icon_style != icon_style;
+            let english_changed = preferences.english != draft.english;
             preferences.theme = Theme::from_index(draft.theme);
             preferences.size = size;
             preferences.english = draft.english;
             preferences.motion = draft.motion;
+            preferences.auto_hide_on_blur = draft.auto_hide_on_blur;
+            preferences.start_with_windows = draft.start_with_windows;
             preferences.hotkey = shortcut;
             preferences.font = draft.font.clamp(0, 3);
             preferences.text_scale = draft.text_scale.clamp(0, 2);
             preferences.icon_style = icon_style;
             preferences.artwork = artwork;
-            (resized, icon_style_changed)
+            (resized, icon_style_changed, english_changed)
         };
+        if english_changed {
+            native::set_tray_language(draft.english);
+        }
         self.apply_preferences();
         self.sync_categories();
         self.save_preferences();
@@ -337,7 +696,7 @@ impl Application {
             );
         }
         if icon_style_changed {
-            self.render_viewport(true);
+            self.render_viewport(true, false);
         }
         self.update_wallpaper_timer();
     }
@@ -356,10 +715,26 @@ impl Application {
         );
     }
 
+    fn clear_wallpaper_resources(&self) {
+        {
+            let mut state = self.wallpaper_state.borrow_mut();
+            state.generation = state.generation.wrapping_add(1);
+            state.appearance = Arc::default();
+        }
+        self.panel.set_wallpaper(Image::default());
+        self.panel.set_show_artwork(false);
+        self.panel.set_show_wallpaper(false);
+    }
+
     fn apply_windows_wallpaper(&self, index: i32) {
+        if self.panel.get_wallpaper_busy() || self.picker_open.get() {
+            return;
+        }
         let Some(directory) = self.wallpaper_directory() else {
             return;
         };
+        self.panel.set_dialog_error("".into());
+        self.panel.set_dialog_status("".into());
         self.panel.set_wallpaper_busy(true);
         let result = wallpaper::apply_to_windows(
             index as usize,
@@ -424,26 +799,107 @@ impl Application {
     }
 
     fn preview_imported_wallpaper(&self, index: i32) {
-        let preview = self
-            .wallpaper_directory()
-            .filter(|_| index >= FIRST_IMPORTED_ARTWORK)
-            .and_then(|directory| {
-                Image::load_from_path(&wallpaper::imported_path(&directory, index, true)).ok()
-            })
-            .unwrap_or_default();
-        self.panel.set_imported_preview(preview);
+        let generation = self.preview_generation.get().wrapping_add(1);
+        self.preview_generation.set(generation);
+        self.previewed_imported.set(index);
+        if index < FIRST_IMPORTED_ARTWORK {
+            self.panel.set_imported_preview(Image::default());
+            return;
+        }
+        let Some(directory) = self.wallpaper_directory() else {
+            self.panel.set_imported_preview(Image::default());
+            return;
+        };
+        if wallpaper::load_imported_thumbnail(directory, index, move |_id, loaded| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    if app.preview_generation.get() != generation {
+                        return;
+                    }
+                    let preview = loaded
+                        .map(|(width, height, rgb)| {
+                            let pixels = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
+                                &rgb, width, height,
+                            );
+                            Image::from_rgb8(pixels)
+                        })
+                        .unwrap_or_default();
+                    app.panel.set_imported_preview(preview);
+                });
+            });
+        })
+        .is_err()
+        {
+            self.panel.set_imported_preview(Image::default());
+        }
+    }
+
+    fn delete_imported_wallpaper(&self, id: i32) {
+        if id < FIRST_IMPORTED_ARTWORK || self.panel.get_wallpaper_busy() || self.picker_open.get()
+        {
+            return;
+        }
+        let (removed, was_active) = {
+            let mut preferences = self.preferences.borrow_mut();
+            let before = preferences.imported_wallpapers.len();
+            preferences.imported_wallpapers.retain(|item| item.id != id);
+            let removed = preferences.imported_wallpapers.len() != before;
+            let was_active = removed && preferences.artwork == id;
+            if was_active {
+                preferences.artwork = -1;
+            }
+            (removed, was_active)
+        };
+        if !removed {
+            return;
+        }
+        if let Some(directory) = self.wallpaper_directory() {
+            wallpaper::delete_imported(&directory, id);
+        }
+        self.save_preferences();
+        self.sync_imported_wallpapers();
+        if self.previewed_imported.get() == id {
+            self.preview_imported_wallpaper(-1);
+            if self.panel.get_dialog() == 1 {
+                self.panel.invoke_select_imported_wallpaper(-1);
+            }
+        }
+        if was_active {
+            self.panel.set_artwork(-1);
+            if self.panel.get_dialog() == 1 {
+                self.panel.invoke_select_imported_wallpaper(-1);
+            }
+            self.update_wallpaper_timer();
+        }
     }
 
     fn import_wallpaper(&self) {
         let Some(directory) = self.wallpaper_directory() else {
             return;
         };
-        if self.panel.get_wallpaper_busy() {
+        if self.panel.get_wallpaper_busy() || self.picker_open.get() {
             return;
         }
         let english = self.preferences.borrow().english;
+        self.picker_open.set(true);
+        self.panel.set_dialog_error("".into());
+        self.panel.set_dialog_status("".into());
         self.panel.set_wallpaper_busy(true);
-        let source = match native::choose_wallpaper(self.panel.window(), english) {
+        if native::choose_wallpaper_async(self.panel.window(), english, move |picked| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| app.wallpaper_picked(directory, picked));
+            });
+        })
+        .is_err()
+        {
+            self.picker_open.set(false);
+            self.wallpaper_import_finished(None);
+        }
+    }
+
+    fn wallpaper_picked(&self, directory: PathBuf, picked: std::io::Result<Option<PathBuf>>) {
+        self.picker_open.set(false);
+        let source = match picked {
             Ok(Some(path)) => path,
             Ok(None) => {
                 self.panel.set_wallpaper_busy(false);
@@ -454,7 +910,7 @@ impl Application {
                 return;
             }
         };
-        let id = self
+        let Some(id) = self
             .preferences
             .borrow()
             .imported_wallpapers
@@ -462,12 +918,17 @@ impl Application {
             .map(|item| item.id)
             .max()
             .unwrap_or(FIRST_IMPORTED_ARTWORK - 1)
-            .saturating_add(1);
-        let name = source
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or("Wallpaper")
-            .to_owned();
+            .checked_add(1)
+        else {
+            self.wallpaper_import_finished(None);
+            return;
+        };
+        let name = catalog::sanitize_display_name(
+            source
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Wallpaper"),
+        );
         if wallpaper::import(source, directory, id, move |imported| {
             let _ = slint::invoke_from_event_loop(move || {
                 with_app(|app| {
@@ -493,6 +954,7 @@ impl Application {
                 self.panel.invoke_select_imported_wallpaper(id);
             }
         } else if self.panel.get_dialog() == 1 {
+            self.panel.set_dialog_status("".into());
             self.panel.set_dialog_error(
                 self.local(
                     "นำเข้าภาพไม่ได้ เลือกไฟล์ JPEG, PNG หรือ WebP ที่เปิดได้",
@@ -506,15 +968,22 @@ impl Application {
     fn windows_wallpaper_finished(&self, applied: bool) {
         self.panel.set_wallpaper_busy(false);
         if self.panel.get_dialog() == 1 {
-            let message = if applied {
-                self.local("ตั้งวอลเปเปอร์ Windows แล้ว", "Windows wallpaper applied")
+            if applied {
+                self.panel.set_dialog_error("".into());
+                self.panel.set_dialog_status(
+                    self.local("ตั้งวอลเปเปอร์ Windows แล้ว", "Windows wallpaper applied")
+                        .into(),
+                );
             } else {
-                self.local(
-                    "ตั้งวอลเปเปอร์ Windows ไม่สำเร็จ",
-                    "Could not set the Windows wallpaper",
-                )
-            };
-            self.panel.set_dialog_error(message.into());
+                self.panel.set_dialog_status("".into());
+                self.panel.set_dialog_error(
+                    self.local(
+                        "ตั้งวอลเปเปอร์ Windows ไม่สำเร็จ",
+                        "Could not set the Windows wallpaper",
+                    )
+                    .into(),
+                );
+            }
         }
         if applied {
             self.update_wallpaper_timer();
@@ -534,11 +1003,17 @@ impl Application {
         if !self.session.borrow().visibility.expanded {
             return;
         }
-        let preferences = self.preferences.borrow();
-        if preferences.artwork >= 0 || preferences.theme == Theme::Glass {
+        let (artwork, theme) = {
+            let preferences = self.preferences.borrow();
+            (preferences.artwork, preferences.theme)
+        };
+        if artwork >= 0 || theme == Theme::Glass {
             self.request_wallpaper();
+        } else {
+            self.clear_wallpaper_resources();
+            self.paint_theme(theme);
         }
-        if preferences.artwork < 0 && preferences.theme == Theme::Glass {
+        if artwork < 0 && theme == Theme::Glass {
             self.wallpaper_timer
                 .start(TimerMode::Repeated, Duration::from_secs(6), || {
                     with_app(Self::request_wallpaper);
@@ -584,9 +1059,9 @@ impl Application {
     }
 
     fn show(&self) {
-        let (was_open, was_shown) = {
+        let was_open = {
             let mut session = self.session.borrow_mut();
-            let previous = (session.visibility.expanded, session.visibility.window_shown);
+            let previous = session.visibility.expanded;
             session.visibility.open();
             previous
         };
@@ -613,22 +1088,15 @@ impl Application {
                 native::startup_error(&error.to_string());
                 return;
             }
+            if !self.focus_hook_attached.replace(true) {
+                native::attach_focus_loss_hook(self.panel.window());
+            }
             self.panel.set_query("".into());
             self.refresh();
-            self.filter(true);
+            self.filter(true, false);
         }
         native::present(self.panel.window(), bounds);
-        if was_shown || !self.panel.get_animations() {
-            self.panel.set_expanded(true);
-        } else {
-            Timer::single_shot(Duration::from_millis(16), || {
-                with_app(|app| {
-                    if app.session.borrow().visibility.expanded {
-                        app.panel.set_expanded(true);
-                    }
-                });
-            });
-        }
+        self.panel.set_expanded(true);
         if self.panel.get_dialog() == 0 {
             self.panel.invoke_focus_search();
         }
@@ -636,6 +1104,9 @@ impl Application {
     }
 
     fn hide(&self) {
+        if self.picker_open.get() {
+            return;
+        }
         let pending = {
             let mut session = self.session.borrow_mut();
             session.opening = None;
@@ -643,6 +1114,7 @@ impl Application {
         };
         let Some(token) = pending else { return };
         self.wallpaper_timer.stop();
+        self.icon_debounce_timer.stop();
         let _ = self.shell.send(Command::PauseIcons);
         if self.panel.get_dialog() != 0 {
             self.panel.invoke_close_dialog();
@@ -661,6 +1133,8 @@ impl Application {
     fn finish_hide(&self, token: u64) {
         if self.session.borrow_mut().visibility.finish_hide(token) {
             let _ = self.panel.hide();
+            self.clear_wallpaper_resources();
+            self.panel.set_imported_preview(Image::default());
         }
     }
 
@@ -674,13 +1148,15 @@ impl Application {
     }
 
     fn refresh(&self) {
-        let generation = {
+        let (generation, show_loading) = {
             let mut session = self.session.borrow_mut();
             session.generation = session.generation.wrapping_add(1);
             session.opening = None;
-            session.generation
+            (session.generation, session.entries.is_empty())
         };
-        self.panel.set_loading(true);
+        if show_loading {
+            self.panel.set_loading(true);
+        }
         self.panel.set_load_failed(false);
         self.panel.set_message("".into());
         if self.shell.send(Command::Refresh(generation)).is_err() {
@@ -695,60 +1171,78 @@ impl Application {
     }
 
     fn sync_categories(&self) {
-        let session = self.session.borrow();
-        let preferences = self.preferences.borrow();
-        let [red, green, blue] = PALETTE[0];
-        let mut rows = vec![CategoryTile {
-            id: ALL,
-            name: if preferences.english {
-                "All"
-            } else {
-                "ทั้งหมด"
-            }
-            .into(),
-            glyph: GLYPHS[0].into(),
-            indicator: Color::from_rgb_u8(red, green, blue),
-            count: session.entries.len() as i32,
-            manual: false,
-        }];
-        rows.extend(preferences.categories.iter().map(|category| {
-            let [red, green, blue] = PALETTE.get(category.color).copied().unwrap_or(PALETTE[0]);
-            CategoryTile {
-                id: category.id,
-                name: category.name(preferences.english).into(),
-                glyph: GLYPHS
-                    .get(category.glyph)
-                    .copied()
-                    .unwrap_or(GLYPHS[0])
-                    .into(),
+        let rows = {
+            let session = self.session.borrow();
+            let preferences = self.preferences.borrow();
+            let [red, green, blue] = PALETTE[0];
+            let mut rows = Vec::with_capacity(preferences.categories.len() + 1);
+            rows.push(CategoryTile {
+                id: ALL,
+                name: if preferences.english {
+                    "All"
+                } else {
+                    "ทั้งหมด"
+                }
+                .into(),
+                glyph: GLYPHS[0].into(),
                 indicator: Color::from_rgb_u8(red, green, blue),
-                count: session
-                    .entries
-                    .iter()
-                    .filter(|entry| category.contains(&entry.file))
-                    .count() as i32,
-                manual: category.is_manual(),
+                count: session.entries.len() as i32,
+                manual: false,
+            });
+            rows.extend(preferences.categories.iter().map(|category| {
+                let [red, green, blue] = PALETTE.get(category.color).copied().unwrap_or(PALETTE[0]);
+                CategoryTile {
+                    id: category.id,
+                    name: category.name(preferences.english).into(),
+                    glyph: GLYPHS
+                        .get(category.glyph)
+                        .copied()
+                        .unwrap_or(GLYPHS[0])
+                        .into(),
+                    indicator: Color::from_rgb_u8(red, green, blue),
+                    count: session
+                        .entries
+                        .iter()
+                        .filter(|entry| category.contains(&entry.file))
+                        .count() as i32,
+                    manual: category.is_manual(),
+                }
+            }));
+            rows
+        };
+        sync_vec_model(&self.categories_model, rows);
+        self.sync_active_category();
+    }
+
+    fn sync_active_category(&self) {
+        let active_id = self.session.borrow().category;
+        let row_count = self.categories_model.row_count();
+        if row_count == 0 {
+            return;
+        }
+        let mut active = self.categories_model.row_data(0).unwrap_or_default();
+        for row in 0..row_count {
+            if let Some(tile) = self.categories_model.row_data(row)
+                && tile.id == active_id
+            {
+                active = tile;
+                break;
             }
-        }));
-        let active = rows
-            .iter()
-            .find(|row| row.id == session.category)
-            .unwrap_or(&rows[0]);
+        }
         self.panel.set_active_category(active.id);
         self.panel.set_active_name(active.name.clone());
         self.panel.set_category_count(active.count);
         self.panel.set_can_move(active.manual);
-        let targets: Vec<_> = rows
-            .iter()
-            .filter(|row| row.manual && row.id != active.id)
-            .cloned()
-            .collect();
-        drop(preferences);
-        drop(session);
-        self.panel
-            .set_categories(ModelRc::new(VecModel::from(rows)));
-        self.panel
-            .set_targets(ModelRc::new(VecModel::from(targets)));
+        let mut targets = Vec::new();
+        for row in 0..row_count {
+            if let Some(tile) = self.categories_model.row_data(row)
+                && tile.manual
+                && tile.id != active.id
+            {
+                targets.push(tile);
+            }
+        }
+        sync_vec_model(&self.targets_model, targets);
     }
 
     fn select_category(&self, id: i32) {
@@ -763,7 +1257,7 @@ impl Application {
             return;
         }
         let mut session = self.session.borrow_mut();
-        if session.category == id {
+        if session.category == id && session.import_target.is_none() {
             return;
         }
         session.category = id;
@@ -772,31 +1266,78 @@ impl Application {
         session.import_target = None;
         drop(session);
         self.panel.set_message("".into());
-        self.sync_categories();
+        self.sync_active_category();
         self.sync_selection();
-        self.filter(true);
+        self.filter(true, false);
+        if self.panel.get_dialog() == 0 {
+            self.panel.invoke_focus_search();
+        }
     }
 
-    fn filter(&self, reset_scroll: bool) {
+    fn search_in_all(&self) {
+        {
+            let mut session = self.session.borrow_mut();
+            session.category = ALL;
+            session.selection.clear();
+            session.select_mode = false;
+            session.import_target = None;
+        }
+        self.panel.set_message("".into());
+        self.sync_active_category();
+        self.sync_selection();
+        self.filter(true, false);
+        if self.panel.get_dialog() == 0 {
+            self.panel.invoke_focus_search();
+        }
+    }
+
+    fn change_sort(&self, order: i32) {
+        let clamped = order.clamp(0, 3);
+        {
+            let mut preferences = self.preferences.borrow_mut();
+            if preferences.sort_order == clamped {
+                return;
+            }
+            preferences.sort_order = clamped;
+        }
+        self.panel.set_sort_order(clamped);
+        self.save_preferences();
+        self.filter(true, false);
+    }
+
+    fn filter(&self, reset_scroll: bool, debounce_icons: bool) {
         let query = catalog::normalized(self.panel.get_query().as_str());
         let terms: Vec<_> = query.split_whitespace().collect();
         let mut session = self.session.borrow_mut();
         let preferences = self.preferences.borrow();
         let all = session.category == ALL;
+        let sort_order = preferences.sort_order.clamp(0, 3);
         let category = preferences
             .categories
             .iter()
             .find(|category| category.id == session.category);
-        session.visible = session
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                ((all || category.is_some_and(|category| category.contains(&entry.file)))
-                    && entry.file.matches_terms(&terms))
-                .then_some(index)
-            })
-            .collect();
+        let mut scores = if terms.is_empty() {
+            Vec::new()
+        } else {
+            vec![0u32; session.entries.len()]
+        };
+        let mut visible = Vec::new();
+        for (index, entry) in session.entries.iter().enumerate() {
+            if !(all || category.is_some_and(|category| category.contains(&entry.file))) {
+                continue;
+            }
+            if let Some(score) = entry.file.search_score(&terms) {
+                if !scores.is_empty() {
+                    scores[index] = score;
+                }
+                visible.push(index);
+            }
+        }
+        catalog::sort_indices(&session.entries, &mut visible, sort_order);
+        if !terms.is_empty() {
+            visible.sort_by(|&a, &b| scores[b].cmp(&scores[a]));
+        }
+        session.visible = visible;
         let count = session.visible.len() as i32;
         session.rendered = 0..0;
         drop(preferences);
@@ -806,7 +1347,7 @@ impl Application {
         if reset_scroll {
             self.panel.invoke_reset_scroll();
         }
-        self.render_viewport(true);
+        self.render_viewport(true, debounce_icons);
     }
 
     fn schedule_viewport(&self) {
@@ -816,25 +1357,25 @@ impl Application {
         Timer::single_shot(Duration::ZERO, || {
             with_app(|app| {
                 app.viewport_pending.set(false);
-                app.render_viewport(false);
+                app.render_viewport(false, false);
             })
         });
     }
 
-    fn render_viewport(&self, force: bool) {
+    fn render_viewport(&self, force: bool, debounce_icons: bool) {
         let mut session = self.session.borrow_mut();
         let len = session.visible.len();
         let columns = self.panel.get_columns().max(1) as usize;
+        let overscan = 2 * columns;
         let first_visible = (self.panel.get_first_visible().max(0) as usize).min(len);
-        let start = first_visible.saturating_sub(columns);
+        let start = first_visible.saturating_sub(overscan);
         let end =
-            (first_visible + self.panel.get_visible_capacity().max(1) as usize + columns).min(len);
+            (first_visible + self.panel.get_visible_capacity().max(1) as usize + overscan).min(len);
         let range = start..end;
         if !force && range == session.rendered {
             return;
         }
-        let indices: Vec<_> = session.visible[range.clone()].to_vec();
-        let rows: Vec<_> = indices
+        let rows: Vec<_> = session.visible[range.clone()]
             .iter()
             .map(|&index| {
                 let mut tile = session.entries[index].tile.clone();
@@ -843,30 +1384,85 @@ impl Application {
             })
             .collect();
         session.rendered = range;
-        let active = session.visibility.expanded && !self.panel.get_loading();
-        let prefer_shell = self.panel.get_icon_style() == 1;
-        let edge = (45.0 * self.panel.window().scale_factor())
-            .ceil()
-            .clamp(96.0, 160.0) as i32;
-        let mut requests = Vec::new();
-        if active {
-            for index in indices {
-                let entry = &mut session.entries[index];
-                if (prefer_shell || entry.tile.kind == TileKind::Shell) && !entry.icon_requested {
-                    entry.icon_requested = true;
-                    requests.push((index, edge));
-                } else if entry.tile.has_icon
-                    && let Some(position) = session.cache.iter().position(|item| item.0 == index)
-                    && let Some(cached) = session.cache.remove(position)
-                {
-                    session.cache.push_back(cached);
-                }
-            }
-        }
-        let generation = session.generation;
         drop(session);
         self.panel.set_tile_start(start as i32);
-        self.rendered_tiles.set_vec(rows);
+        sync_vec_model(&self.rendered_tiles, rows);
+        if debounce_icons {
+            self.icon_debounce_timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(ICON_DEBOUNCE_MS),
+                || with_app(Self::request_viewport_icons),
+            );
+        } else {
+            self.icon_debounce_timer.stop();
+            self.request_viewport_icons();
+        }
+    }
+
+    fn request_viewport_icons(&self) {
+        let edge = self.icon_edge();
+        let prefer_shell = self.panel.get_icon_style() == 1;
+        let loading = self.panel.get_loading();
+        let (generation, requests, rehydrated_updates) = {
+            let mut session = self.session.borrow_mut();
+            if !session.visibility.expanded || loading {
+                return;
+            }
+            if session.icon_edge != edge {
+                session.icon_edge = edge;
+            }
+            let preferences = self.preferences.borrow();
+            let indices: Vec<usize> = session.visible[session.rendered.clone()].to_vec();
+            let mut requests = Vec::new();
+            let mut rehydrated = Vec::new();
+            for (slot, index) in indices.into_iter().enumerate() {
+                let has_icon = session.entries[index].tile.has_icon;
+                let identity = session.entries[index].file.identity.clone();
+                if has_icon {
+                    if let Some(id) = identity.as_deref() {
+                        session.icon_cache.touch(&(catalog::identity_key(id), edge));
+                    }
+                    continue;
+                }
+                let needs_shell =
+                    prefer_shell || session.entries[index].tile.kind == TileKind::Shell;
+                if !needs_shell || session.entries[index].icon_requested {
+                    continue;
+                }
+                if let Some(id) = identity.as_deref() {
+                    let key = catalog::identity_key(id);
+                    let should_reduce = is_icon_reduced(&preferences.reduced_icons, id);
+                    if let Some(cached) = session.icon_cache.get_and_touch(&(key, edge)) {
+                        let original = cached.original.clone();
+                        let icon = if should_reduce {
+                            cached.reduced.clone().unwrap_or_else(|| original.clone())
+                        } else {
+                            original.clone()
+                        };
+                        let border_removed = cached.border_removed;
+                        let entry = &mut session.entries[index];
+                        entry.original_icon = original;
+                        entry.icon_border_removed = border_removed;
+                        entry.tile.icon = icon;
+                        entry.tile.has_icon = true;
+                        entry.icon_requested = true;
+                        let mut tile = entry.tile.clone();
+                        tile.marked = session.selection.contains(&index);
+                        rehydrated.push((slot, tile));
+                        continue;
+                    }
+                    session.entries[index].icon_requested = true;
+                    requests.push((index, edge, should_reduce));
+                } else {
+                    session.entries[index].icon_requested = true;
+                    requests.push((index, edge, false));
+                }
+            }
+            (session.generation, requests, rehydrated)
+        };
+        for (slot, tile) in rehydrated_updates {
+            self.rendered_tiles.set_row_data(slot, tile);
+        }
         if !requests.is_empty() {
             let _ = self.shell.send(Command::LoadIcons {
                 generation,
@@ -909,7 +1505,7 @@ impl Application {
         session.selection.clear();
         drop(session);
         self.sync_selection();
-        self.render_viewport(true);
+        self.render_viewport(true, false);
         self.panel.invoke_focus_search();
     }
 
@@ -931,9 +1527,9 @@ impl Application {
         session.select_mode = true;
         drop(session);
         self.panel.set_query("".into());
-        self.sync_categories();
+        self.sync_active_category();
         self.sync_selection();
-        self.filter(true);
+        self.filter(true, false);
         self.panel.invoke_focus_search();
     }
 
@@ -959,7 +1555,51 @@ impl Application {
         }
         drop(session);
         self.sync_selection();
-        self.render_viewport(true);
+        self.render_viewport(true, false);
+    }
+
+    fn remove_selected_from_category(&self) {
+        let (category_id, keys) = {
+            let session = self.session.borrow();
+            let keys: Vec<String> = session
+                .selection
+                .iter()
+                .filter_map(|&index| session.entries.get(index)?.file.identity.clone())
+                .collect();
+            (session.category, keys)
+        };
+        if keys.is_empty() {
+            return;
+        }
+        let removed_any = {
+            let mut preferences = self.preferences.borrow_mut();
+            let Some(category) = preferences
+                .categories
+                .iter_mut()
+                .find(|category| category.id == category_id && category.is_manual())
+            else {
+                return;
+            };
+            let mut changed = false;
+            for key in &keys {
+                if category.remove(key) {
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if !removed_any {
+            return;
+        }
+        {
+            let mut session = self.session.borrow_mut();
+            session.selection.clear();
+            session.select_mode = false;
+        }
+        self.save_preferences();
+        self.sync_categories();
+        self.sync_selection();
+        self.filter(false, false);
     }
 
     fn activate(&self, visible: i32) {
@@ -981,7 +1621,7 @@ impl Application {
             drop(session);
             self.panel.set_selected(visible as i32);
             self.sync_selection();
-            self.render_viewport(true);
+            self.update_rendered_entry(index);
             return;
         }
         if session.opening.is_some() {
@@ -989,6 +1629,7 @@ impl Application {
         }
         session.request_serial = session.request_serial.wrapping_add(1);
         let (request, generation) = (session.request_serial, session.generation);
+        native::lower_window(self.panel.window());
         if self
             .shell
             .send(Command::Open {
@@ -1000,6 +1641,213 @@ impl Application {
         {
             session.opening = Some(request);
             self.panel.set_launching(true);
+        }
+    }
+
+    fn tile_action(&self, visible: i32, action: &str) {
+        match action {
+            "open" => self.activate(visible),
+            "runas" => self.open_with_verb(visible, "runas"),
+            "properties" => self.open_with_verb(visible, "properties"),
+            "reveal" => self.reveal_item(visible),
+            "copy-path" => self.copy_item_path(visible),
+            "assign" => self.assign_single_item(visible),
+            "remove-from-category" => self.remove_single_from_category(visible),
+            "inspect-icon" => self.inspect_icon(visible),
+            "recycle" => self.recycle_item(visible),
+            _ => {}
+        }
+    }
+
+    fn open_with_verb(&self, visible: i32, verb: &str) {
+        let Ok(visible) = usize::try_from(visible) else {
+            return;
+        };
+        let mut session = self.session.borrow_mut();
+        if !session.visibility.expanded
+            || self.panel.get_loading()
+            || self.panel.get_dialog() != 0
+            || session.opening.is_some()
+        {
+            return;
+        }
+        let Some(&index) = session.visible.get(visible) else {
+            return;
+        };
+        session.request_serial = session.request_serial.wrapping_add(1);
+        let (request, generation) = (session.request_serial, session.generation);
+        native::lower_window(self.panel.window());
+        if self
+            .shell
+            .send(Command::OpenVerb {
+                generation,
+                index,
+                verb: verb.to_owned(),
+                request,
+            })
+            .is_ok()
+        {
+            session.opening = Some(request);
+            self.panel.set_launching(true);
+        }
+    }
+
+    fn reveal_item(&self, visible: i32) {
+        let Ok(visible) = usize::try_from(visible) else {
+            return;
+        };
+        let mut session = self.session.borrow_mut();
+        if !session.visibility.expanded
+            || self.panel.get_loading()
+            || self.panel.get_dialog() != 0
+            || session.opening.is_some()
+        {
+            return;
+        }
+        let Some(&index) = session.visible.get(visible) else {
+            return;
+        };
+        session.request_serial = session.request_serial.wrapping_add(1);
+        let (request, generation) = (session.request_serial, session.generation);
+        native::lower_window(self.panel.window());
+        if self
+            .shell
+            .send(Command::Reveal {
+                generation,
+                index,
+                request,
+            })
+            .is_ok()
+        {
+            session.opening = Some(request);
+            self.panel.set_launching(true);
+        }
+    }
+
+    fn copy_item_path(&self, visible: i32) {
+        let text = {
+            let session = self.session.borrow();
+            usize::try_from(visible)
+                .ok()
+                .and_then(|row| session.visible.get(row))
+                .and_then(|&index| session.entries.get(index))
+                .and_then(|entry| {
+                    entry
+                        .file
+                        .path
+                        .clone()
+                        .or_else(|| entry.file.identity.clone())
+                })
+        };
+        let Some(text) = text else {
+            return;
+        };
+        if native::copy_text_to_clipboard(&text) {
+            let notice = self.local("คัดลอกเส้นทางแล้ว", "Path copied");
+            self.panel.set_message(notice.into());
+            self.message_timer
+                .start(TimerMode::SingleShot, Duration::from_secs(2), move || {
+                    with_app(|app| {
+                        if app.panel.get_message().as_str() == notice {
+                            app.panel.set_message("".into());
+                        }
+                    });
+                });
+        } else {
+            self.panel.set_message(
+                self.local("คัดลอกเส้นทางไม่สำเร็จ", "Could not copy path")
+                    .into(),
+            );
+        }
+        self.panel.invoke_focus_search();
+    }
+
+    fn assign_single_item(&self, visible: i32) {
+        let Ok(visible) = usize::try_from(visible) else {
+            return;
+        };
+        {
+            let mut session = self.session.borrow_mut();
+            let Some(&index) = session.visible.get(visible) else {
+                return;
+            };
+            session.selection.clear();
+            session.selection.insert(index);
+        }
+        self.sync_selection();
+        self.panel.set_dialog_error("".into());
+        self.panel.set_dialog_status("".into());
+        self.panel.set_dialog(3);
+    }
+
+    fn remove_single_from_category(&self, visible: i32) {
+        let Ok(visible) = usize::try_from(visible) else {
+            return;
+        };
+        let (category_id, key) = {
+            let session = self.session.borrow();
+            let key = session
+                .visible
+                .get(visible)
+                .and_then(|&index| session.entries.get(index))
+                .and_then(|entry| entry.file.identity.clone());
+            (session.category, key)
+        };
+        let Some(key) = key else {
+            return;
+        };
+        let removed = {
+            let mut preferences = self.preferences.borrow_mut();
+            preferences
+                .categories
+                .iter_mut()
+                .find(|category| category.id == category_id && category.is_manual())
+                .is_some_and(|category| category.remove(&key))
+        };
+        if !removed {
+            return;
+        }
+        self.save_preferences();
+        self.sync_categories();
+        self.filter(false, false);
+    }
+
+    fn recycle_item(&self, visible: i32) {
+        let Ok(visible) = usize::try_from(visible) else {
+            return;
+        };
+        let mut session = self.session.borrow_mut();
+        if !session.visibility.expanded
+            || self.panel.get_loading()
+            || self.panel.get_dialog() != 0
+            || session.opening.is_some()
+            || session.deleting.is_some()
+        {
+            return;
+        }
+        let Some(&index) = session.visible.get(visible) else {
+            return;
+        };
+        if session
+            .entries
+            .get(index)
+            .is_none_or(|entry| entry.file.path.is_none())
+        {
+            return;
+        }
+        session.request_serial = session.request_serial.wrapping_add(1);
+        let (request, generation) = (session.request_serial, session.generation);
+        native::lower_window(self.panel.window());
+        if self
+            .shell
+            .send(Command::DeleteToRecycleBin {
+                generation,
+                index,
+                request,
+            })
+            .is_ok()
+        {
+            session.deleting = Some(request);
         }
     }
 
@@ -1021,6 +1869,7 @@ impl Application {
             glyph_index: category.glyph.min(GLYPHS.len() - 1) as i32,
         });
         self.panel.set_dialog_error("".into());
+        self.panel.set_dialog_status("".into());
         self.panel.set_dialog(2);
     }
 
@@ -1108,6 +1957,7 @@ impl Application {
         }
         self.panel.invoke_close_dialog();
         if adding {
+            self.sync_categories();
             self.select_category(id);
         } else {
             self.refresh_category_change(id, false);
@@ -1168,7 +2018,7 @@ impl Application {
         self.sync_categories();
         if affected {
             self.sync_selection();
-            self.filter(true);
+            self.filter(true, false);
         }
     }
 
@@ -1224,6 +2074,7 @@ impl Application {
         }
         drop(preferences);
         self.save_preferences();
+        self.sync_categories();
         self.panel.invoke_close_dialog();
         self.select_category(destination);
     }
@@ -1231,44 +2082,67 @@ impl Application {
     fn desktop_event(&self, event: Event) {
         match event {
             Event::Snapshot { generation, result } => {
+                let edge = self.icon_edge();
                 let mut session = self.session.borrow_mut();
                 if generation != session.generation {
                     return;
                 }
+                let was_empty = session.entries.is_empty();
+                session.icon_edge = edge;
                 match result {
                     Ok(files) => {
-                        session.entries = files
-                            .into_iter()
-                            .map(|file| {
-                                let tile = file.tile();
-                                Entry {
-                                    file,
-                                    tile,
-                                    icon_requested: false,
-                                    original_icon: Image::default(),
-                                    icon_border_removed: false,
+                        let preferences = self.preferences.borrow();
+                        let mut entries = Vec::with_capacity(files.len());
+                        for file in files {
+                            let mut tile = build_tile(&file);
+                            let mut original_icon = Image::default();
+                            let mut icon_border_removed = false;
+                            let mut icon_requested = false;
+                            if let Some(identity) = file.identity.as_deref() {
+                                let key = catalog::identity_key(identity);
+                                if let Some(cached) = session.icon_cache.get_and_touch(&(key, edge))
+                                {
+                                    let should_reduce =
+                                        is_icon_reduced(&preferences.reduced_icons, identity);
+                                    original_icon = cached.original.clone();
+                                    icon_border_removed = cached.border_removed;
+                                    tile.icon = if should_reduce {
+                                        cached
+                                            .reduced
+                                            .clone()
+                                            .unwrap_or_else(|| original_icon.clone())
+                                    } else {
+                                        original_icon.clone()
+                                    };
+                                    tile.has_icon = true;
+                                    icon_requested = true;
                                 }
-                            })
-                            .collect();
-                        session.cache.clear();
-                        session.cache_bytes = 0;
+                            }
+                            entries.push(Entry {
+                                file,
+                                tile,
+                                icon_requested,
+                                original_icon,
+                                icon_border_removed,
+                            });
+                        }
+                        drop(preferences);
+                        session.entries = entries;
                         session.selection.clear();
                         drop(session);
                         self.panel.set_loading(false);
                         self.sync_categories();
                         self.sync_selection();
-                        self.filter(true);
+                        self.filter(was_empty, false);
                     }
                     Err(error) => {
                         session.entries.clear();
                         session.selection.clear();
-                        session.cache.clear();
-                        session.cache_bytes = 0;
                         drop(session);
                         self.shell_failed(&error);
                         self.sync_categories();
                         self.sync_selection();
-                        self.filter(true);
+                        self.filter(true, false);
                     }
                 }
             }
@@ -1278,59 +2152,81 @@ impl Application {
                 icon,
             } => {
                 let mut session = self.session.borrow_mut();
-                if generation != session.generation {
+                if generation != session.generation || index >= session.entries.len() {
                     return;
                 }
-                let Some(entry) = session.entries.get_mut(index) else {
-                    return;
+                let edge = if session.icon_edge > 0 {
+                    session.icon_edge
+                } else {
+                    self.icon_edge()
                 };
-                let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                let original_pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
                     &icon.rgba,
                     icon.width,
                     icon.height,
                 );
-                entry.original_icon = Image::from_rgba8_premultiplied(pixels);
-                entry.icon_border_removed = icon.border_removed;
-                entry.tile.icon = entry
-                    .file
-                    .identity
-                    .as_ref()
-                    .filter(|key| self.preferences.borrow().reduced_icons.contains(*key))
-                    .and_then(|_| icon_treatment::reduce_white_plate(&entry.original_icon))
-                    .unwrap_or_else(|| entry.original_icon.clone());
-                entry.tile.has_icon = true;
-                let size = 2 * icon.rgba.len();
-                session.cache.push_back((index, size));
-                session.cache_bytes += size;
-                let mut evicted = Vec::new();
-                while session.cache.len() > MAX_ICON_COUNT || session.cache_bytes > MAX_ICON_CACHE {
-                    let Some((old_index, size)) = session.cache.pop_front() else {
-                        break;
-                    };
-                    session.cache_bytes -= size;
-                    let entry = &mut session.entries[old_index];
-                    entry.tile.icon = Image::default();
-                    entry.original_icon = Image::default();
-                    entry.icon_border_removed = false;
-                    entry.tile.has_icon = false;
-                    entry.icon_requested = false;
-                    evicted.push(old_index);
+                let original_icon = Image::from_rgba8_premultiplied(original_pixels);
+                let reduced_icon = icon.reduced_rgba.as_deref().map(|rgba| {
+                    let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                        rgba,
+                        icon.width,
+                        icon.height,
+                    );
+                    Image::from_rgba8_premultiplied(pixels)
+                });
+                let base_bytes = icon.rgba.len();
+                let bytes = if reduced_icon.is_some() {
+                    base_bytes.saturating_mul(2)
+                } else {
+                    base_bytes
+                };
+                let identity = session.entries[index].file.identity.clone();
+                let should_reduce = identity.as_deref().is_some_and(|id| {
+                    is_icon_reduced(&self.preferences.borrow().reduced_icons, id)
+                });
+                let tile_icon = if should_reduce {
+                    reduced_icon
+                        .clone()
+                        .unwrap_or_else(|| original_icon.clone())
+                } else {
+                    original_icon.clone()
+                };
+                {
+                    let entry = &mut session.entries[index];
+                    entry.original_icon = original_icon.clone();
+                    entry.icon_border_removed = icon.border_removed;
+                    entry.tile.icon = tile_icon;
+                    entry.tile.has_icon = true;
                 }
+                let evicted_keys = if let Some(id) = identity.as_deref() {
+                    session.icon_cache.insert(
+                        (catalog::identity_key(id), edge),
+                        CachedIcon {
+                            original: original_icon,
+                            reduced: reduced_icon,
+                            border_removed: icon.border_removed,
+                            base_bytes,
+                            bytes,
+                        },
+                    )
+                } else {
+                    Vec::new()
+                };
+                let evicted_indices =
+                    clear_evicted_entries(&mut session.entries, &evicted_keys, edge, Some(index));
+                let rendered_slice = &session.visible[session.rendered.clone()];
                 let updates: Vec<_> = std::iter::once(index)
-                    .chain(evicted)
+                    .chain(evicted_indices)
                     .filter_map(|entry_index| {
-                        let row = session.visible.binary_search(&entry_index).ok()?;
-                        if !session.rendered.contains(&row) {
-                            return None;
-                        }
+                        let slot = rendered_slice.iter().position(|&vis| vis == entry_index)?;
                         let mut tile = session.entries[entry_index].tile.clone();
                         tile.marked = session.selection.contains(&entry_index);
-                        Some((row - session.rendered.start, tile))
+                        Some((slot, tile))
                     })
                     .collect();
                 drop(session);
-                for (row, tile) in updates {
-                    self.rendered_tiles.set_row_data(row, tile);
+                for (slot, tile) in updates {
+                    self.rendered_tiles.set_row_data(slot, tile);
                 }
             }
             Event::Opened { request, result } => {
@@ -1348,6 +2244,27 @@ impl Application {
                         self.panel.set_message(
                             self.local("เปิดรายการไม่สำเร็จ", "Could not open this item")
                                 .into(),
+                        );
+                    }
+                }
+            }
+            Event::Deleted { request, result } => {
+                let mut session = self.session.borrow_mut();
+                if session.deleting != Some(request) {
+                    return;
+                }
+                session.deleting = None;
+                drop(session);
+                match result {
+                    Ok(()) => self.refresh(),
+                    Err(error) => {
+                        eprintln!("Rust Space deleting Desktop item: {error}");
+                        self.panel.set_message(
+                            self.local(
+                                "ย้ายไปถังรีไซเคิลไม่สำเร็จ",
+                                "Could not move this item to the Recycle Bin",
+                            )
+                            .into(),
                         );
                     }
                 }
@@ -1374,6 +2291,23 @@ fn native_event(event: native::Event) {
                     app.refresh();
                 }
             }
+            native::Event::Deactivated => {
+                let session = app.session.borrow();
+                let should_hide = app.preferences.borrow().auto_hide_on_blur
+                    && app.panel.get_dialog() == 0
+                    && !app.picker_open.get()
+                    && session.visibility.expanded
+                    && session.deleting.is_none();
+                drop(session);
+                if should_hide {
+                    app.hide();
+                }
+            }
+            native::Event::OpenSettings => {
+                app.show();
+                app.panel.invoke_open_settings();
+            }
+            native::Event::Refresh => app.refresh(),
             native::Event::Quit => {
                 let _ = slint::quit_event_loop();
             }
@@ -1382,6 +2316,7 @@ fn native_event(event: native::Event) {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    native::harden_dll_search();
     native::setup_dpi();
     let Some(_instance) = native::Instance::acquire()? else {
         return Ok(());
@@ -1400,6 +2335,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.preferences.borrow_mut().hotkey = shortcut.to_string();
     app.panel.set_shortcut(shortcut.to_string().into());
     let host = native::Host::create(native_event, shortcut)?;
+    native::set_tray_language(app.preferences.borrow().english);
     app.panel.set_hotkey_available(host.hotkey_available);
     if !std::env::args_os().skip(1).any(|arg| arg == "--background") {
         Timer::single_shot(Duration::ZERO, || with_app(Application::show));
@@ -1411,5 +2347,109 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn main() {
     if let Err(error) = run() {
         native::startup_error(&format!("เริ่ม Rust Space ไม่สำเร็จ\n{error}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_cached(base_bytes: usize, has_reduced: bool) -> CachedIcon {
+        CachedIcon {
+            original: Image::default(),
+            reduced: has_reduced.then(Image::default),
+            border_removed: false,
+            base_bytes,
+            bytes: if has_reduced {
+                base_bytes * 2
+            } else {
+                base_bytes
+            },
+        }
+    }
+
+    #[test]
+    fn icon_cache_accounts_single_vs_double_bytes_and_lru_evicts() {
+        let mut cache = IconCache::default();
+        let k1 = ("a".to_owned(), 64);
+        let k2 = ("b".to_owned(), 64);
+        let k3 = ("c".to_owned(), 64);
+
+        assert!(
+            cache
+                .insert(k1.clone(), dummy_cached(100, false))
+                .is_empty()
+        );
+        assert_eq!(cache.bytes, 100);
+
+        assert!(cache.insert(k2.clone(), dummy_cached(100, true)).is_empty());
+        assert_eq!(cache.bytes, 300);
+
+        // Touch k1 so k2 becomes the LRU candidate.
+        assert!(cache.get_and_touch(&k1).is_some());
+
+        assert!(
+            cache
+                .insert(k3.clone(), dummy_cached(100, false))
+                .is_empty()
+        );
+        assert_eq!(cache.bytes, 400);
+
+        // Evict down to 2 items: k2 must be evicted first.
+        let evicted = cache.evict_over_budget(2, MAX_ICON_CACHE);
+        assert_eq!(evicted, vec![k2]);
+        assert_eq!(cache.bytes, 200);
+        assert!(cache.peek(&k1).is_some());
+        assert!(cache.peek(&k3).is_some());
+
+        // Toggling reduced adjusts bytes cleanly.
+        assert!(cache.set_reduced(&k1, Some(Image::default())).is_empty());
+        assert_eq!(cache.bytes, 300);
+        assert!(cache.set_reduced(&k1, None).is_empty());
+        assert_eq!(cache.bytes, 200);
+    }
+
+    #[test]
+    fn build_tile_populates_detail_path_folder_and_exec_flags() {
+        let pdf = FileMeta::new(
+            "Report".into(),
+            Some("C:\\Desktop\\Report.pdf".into()),
+            Some("C:\\Desktop\\Report.pdf"),
+            false,
+            100,
+            2 * 1024 * 1024,
+        );
+        let pdf_tile = build_tile(&pdf);
+        assert!(pdf_tile.has_path);
+        assert!(!pdf_tile.is_folder);
+        assert!(!pdf_tile.is_exec);
+        assert!(pdf_tile.detail.as_str().contains("Report"));
+        assert!(pdf_tile.detail.as_str().contains("PDF"));
+        assert!(pdf_tile.detail.as_str().contains("2.0 MB"));
+
+        let script = FileMeta::new(
+            "deploy".into(),
+            Some("C:\\Desktop\\deploy.ps1".into()),
+            Some("C:\\Desktop\\deploy.ps1"),
+            false,
+            100,
+            512,
+        );
+        let script_tile = build_tile(&script);
+        assert!(script_tile.is_exec);
+        assert!(script_tile.has_path);
+
+        let folder = FileMeta::new(
+            "Work".into(),
+            Some("C:\\Desktop\\Work".into()),
+            Some("C:\\Desktop\\Work"),
+            true,
+            100,
+            0,
+        );
+        let folder_tile = build_tile(&folder);
+        assert!(folder_tile.is_folder);
+        assert!(!folder_tile.is_exec);
+        assert!(folder_tile.has_path);
     }
 }

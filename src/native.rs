@@ -1,34 +1,53 @@
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr;
 use std::time::Duration;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+    GetLastError, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Controls::Dialogs::{
-    CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
+};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    GetScaleFactorForMonitor, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    FOLDERID_LocalAppData, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FileOpenDialog, GetScaleFactorForMonitor, IFileOpenDialog, KF_FLAG_DEFAULT, NIF_ICON,
+    NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SHGetKnownFolderPath, SIGDN_FILESYSPATH,
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
+use windows::core::{Error, HRESULT, HSTRING, PCWSTR, PWSTR, Result, w};
 
 use crate::{
     hotkey::Hotkey,
@@ -37,13 +56,16 @@ use crate::{
 
 const HOST_CLASS: PCWSTR = w!("RustSpaceWindowHost");
 const INSTANCE_NAME: PCWSTR = w!("Local\\RustSpace.Instance");
+const REOPEN_MESSAGE_NAME: PCWSTR = w!("RustSpace.Reopen");
+const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE: PCWSTR = w!("RustSpace");
 const TRAY_MESSAGE: u32 = WM_APP + 1;
-const REOPEN_MESSAGE: u32 = WM_APP + 2;
 const TRAY_ID: u32 = 1;
 const FIRST_HOTKEY_ID: i32 = 1;
 const SECOND_HOTKEY_ID: i32 = 2;
 const TRAY_RETRY_TIMER: usize = 2;
 const TRAY_KEY_SELECT: u32 = NIN_SELECT | 1;
+const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Event {
@@ -51,19 +73,103 @@ pub(crate) enum Event {
     Show,
     TaskbarCreated,
     Quit,
+    Deactivated,
+    OpenSettings,
+    Refresh,
 }
 
 struct HostState {
     hwnd: HWND,
     icon: HICON,
+    reopen_message: u32,
     taskbar_created: u32,
     tray_v4: bool,
+    english: bool,
     hotkey: Option<(i32, Hotkey)>,
     send: fn(Event),
 }
 
 thread_local! {
     static HOST: RefCell<Option<HostState>> = const { RefCell::new(None) };
+    static PANEL_HOOK: RefCell<Option<(HWND, WNDPROC)>> = const { RefCell::new(None) };
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+fn reopen_message() -> u32 {
+    unsafe { RegisterWindowMessageW(REOPEN_MESSAGE_NAME) }
+}
+
+fn process_matches_current_exe(pid: u32) -> bool {
+    let Ok(current) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let _guard = OwnedHandle(handle);
+    let mut buffer = vec![0u16; 4096];
+    let mut len = buffer.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+    let target = PathBuf::from(OsString::from_wide(&buffer[..len as usize]));
+    if let (Ok(left), Ok(right)) = (
+        std::fs::canonicalize(&current),
+        std::fs::canonicalize(&target),
+    ) {
+        return left == right;
+    }
+    let normalize = |path: &PathBuf| {
+        let text = path.to_string_lossy();
+        text.strip_prefix(r"\\?\")
+            .unwrap_or(&text)
+            .to_ascii_lowercase()
+    };
+    normalize(&current) == normalize(&target)
+}
+
+pub(crate) fn harden_dll_search() {
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
 }
 
 pub(crate) struct Instance(HANDLE);
@@ -74,18 +180,24 @@ impl Instance {
         if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
             return Ok(Some(mutex));
         }
+        let reopen = reopen_message();
         // The first process may still be constructing its message window.
         for _ in 0..30 {
             if let Ok(window) = unsafe { FindWindowW(HOST_CLASS, PCWSTR::null()) } {
+                let mut pid = 0u32;
                 unsafe {
-                    let mut pid = 0;
                     GetWindowThreadProcessId(window, Some(&mut pid));
-                    if pid != 0 {
-                        let _ = AllowSetForegroundWindow(pid);
-                    }
-                    PostMessageW(Some(window), REOPEN_MESSAGE, WPARAM(0), LPARAM(0))?;
                 }
-                return Ok(None);
+                if pid != 0 && process_matches_current_exe(pid) {
+                    if reopen == 0 {
+                        return Err(Error::from_thread());
+                    }
+                    unsafe {
+                        let _ = AllowSetForegroundWindow(pid);
+                        PostMessageW(Some(window), reopen, WPARAM(0), LPARAM(0))?;
+                    }
+                    return Ok(None);
+                }
             }
             std::thread::sleep(Duration::from_millis(40));
         }
@@ -122,7 +234,7 @@ impl Host {
             if RegisterClassW(&class) == 0 {
                 return Err(Error::from_thread());
             }
-            let hwnd = CreateWindowExW(
+            let hwnd = match CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 HOST_CLASS,
                 w!("Rust Space controls"),
@@ -135,11 +247,18 @@ impl Host {
                 None,
                 Some(instance),
                 None,
-            )?;
+            ) {
+                Ok(hwnd) => hwnd,
+                Err(error) => {
+                    let _ = UnregisterClassW(HOST_CLASS, Some(instance));
+                    return Err(error);
+                }
+            };
             let icon = match tray_icon() {
                 Ok(icon) => icon,
                 Err(error) => {
                     let _ = DestroyWindow(hwnd);
+                    let _ = UnregisterClassW(HOST_CLASS, Some(instance));
                     return Err(error);
                 }
             };
@@ -148,8 +267,10 @@ impl Host {
                 *state = Some(HostState {
                     hwnd,
                     icon,
+                    reopen_message: reopen_message(),
                     taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                     tray_v4: false,
+                    english: false,
                     hotkey,
                     send,
                 });
@@ -177,8 +298,19 @@ impl Drop for Host {
         }
         unsafe {
             let _ = DestroyWindow(self.hwnd);
+            if let Ok(instance) = GetModuleHandleW(None) {
+                let _ = UnregisterClassW(HOST_CLASS, Some(instance.into()));
+            }
         }
     }
+}
+
+pub(crate) fn set_tray_language(english: bool) {
+    HOST.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.english = english;
+        }
+    });
 }
 
 fn register_shortcut(hwnd: HWND, id: i32, shortcut: Hotkey) -> Option<(i32, Hotkey)> {
@@ -271,7 +403,7 @@ fn notification(state: &HostState) -> NOTIFYICONDATAW {
         || "Rust Space".into(),
         |(_, hotkey)| format!("Rust Space ({hotkey})"),
     );
-    for (slot, ch) in info.szTip.iter_mut().zip(tip.encode_utf16()) {
+    for (slot, ch) in info.szTip[..127].iter_mut().zip(tip.encode_utf16()) {
         *slot = ch;
     }
     info
@@ -300,20 +432,63 @@ fn install_tray_icon() {
     });
 }
 
-fn tray_menu(hwnd: HWND, hotkey_available: bool) -> Option<Event> {
+fn tray_menu(hwnd: HWND, hotkey_available: bool, english: bool) -> Option<Event> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let _ = AppendMenuW(menu, MF_STRING, 1, w!("เปิดหรือซ่อน Rust Space"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            1,
+            if english {
+                w!("Show or hide Rust Space")
+            } else {
+                w!("เปิดหรือซ่อน Rust Space")
+            },
+        );
         if !hotkey_available {
             let _ = AppendMenuW(
                 menu,
                 MF_STRING | MF_GRAYED,
                 0,
-                w!("คีย์ลัดเปิดและซ่อนไม่พร้อมใช้งาน"),
+                if english {
+                    w!("Global shortcut unavailable")
+                } else {
+                    w!("คีย์ลัดเปิดและซ่อนไม่พร้อมใช้งาน")
+                },
             );
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, 2, w!("ออกจากโปรแกรม"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            3,
+            if english {
+                w!("Refresh")
+            } else {
+                w!("รีเฟรช")
+            },
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            4,
+            if english {
+                w!("Settings")
+            } else {
+                w!("ตั้งค่า")
+            },
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            2,
+            if english {
+                w!("Quit")
+            } else {
+                w!("ออกจากโปรแกรม")
+            },
+        );
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         let _ = SetForegroundWindow(hwnd);
@@ -331,6 +506,8 @@ fn tray_menu(hwnd: HWND, hotkey_available: bool) -> Option<Event> {
         match command.0 {
             1 => Some(Event::Toggle),
             2 => Some(Event::Quit),
+            3 => Some(Event::Refresh),
+            4 => Some(Event::OpenSettings),
             _ => None,
         }
     }
@@ -345,29 +522,32 @@ unsafe extern "system" fn window_proc(
     let state = HOST.with_borrow(|state| {
         state.as_ref().map(|s| {
             (
+                s.reopen_message,
                 s.taskbar_created,
                 s.tray_v4,
+                s.english,
                 s.hotkey.map(|(id, _)| id),
                 s.send,
             )
         })
     });
-    if let Some((taskbar_created, tray_v4, hotkey_id, send)) = state {
+    if let Some((reopen_message, taskbar_created, tray_v4, english, hotkey_id, send)) = state {
         let event = match message {
             WM_HOTKEY if hotkey_id.is_some_and(|id| wparam.0 == id as usize) => Some(Event::Toggle),
             WM_TIMER if wparam.0 == TRAY_RETRY_TIMER => {
                 install_tray_icon();
                 None
             }
-            REOPEN_MESSAGE => Some(Event::Show),
             WM_CLOSE => Some(Event::Quit),
+            WM_ENDSESSION if wparam.0 != 0 => Some(Event::Quit),
             TRAY_MESSAGE => match ((lparam.0 as u32) & 0xffff, tray_v4) {
                 (NIN_SELECT | TRAY_KEY_SELECT, true) | (WM_LBUTTONUP, false) => Some(Event::Toggle),
                 (WM_CONTEXTMENU, true) | (WM_RBUTTONUP, false) => {
-                    tray_menu(hwnd, hotkey_id.is_some())
+                    tray_menu(hwnd, hotkey_id.is_some(), english)
                 }
                 _ => None,
             },
+            _ if reopen_message != 0 && reopen_message == message => Some(Event::Show),
             _ if taskbar_created != 0 && taskbar_created == message => {
                 install_tray_icon();
                 Some(Event::TaskbarCreated)
@@ -382,55 +562,303 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+unsafe extern "system" fn panel_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_ACTIVATE && (wparam.0 & 0xffff) == WA_INACTIVE as usize {
+        let send = HOST.with_borrow(|state| state.as_ref().map(|s| s.send));
+        if let Some(send) = send {
+            send(Event::Deactivated);
+        }
+    }
+    let previous = PANEL_HOOK.with_borrow(|slot| {
+        slot.filter(|(hooked, _)| *hooked == hwnd)
+            .and_then(|(_, proc)| proc)
+    });
+    if message == WM_NCDESTROY {
+        PANEL_HOOK.with_borrow_mut(|slot| {
+            if slot.is_some_and(|(hooked, _)| hooked == hwnd) {
+                *slot = None;
+            }
+        });
+    }
+    match previous {
+        Some(proc) => unsafe { CallWindowProcW(Some(proc), hwnd, message, wparam, lparam) },
+        None => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn window_hwnd(window: &slint::Window) -> Option<HWND> {
+    let provider = window.window_handle();
+    let raw = provider.window_handle().ok()?;
+    match raw.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+pub(crate) fn attach_focus_loss_hook(window: &slint::Window) {
+    let Some(hwnd) = window_hwnd(window) else {
+        return;
+    };
+    PANEL_HOOK.with_borrow_mut(|slot| {
+        if slot.is_some_and(|(hooked, _)| hooked == hwnd) {
+            return;
+        }
+        let previous = unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, panel_window_proc as *const () as isize)
+        };
+        if previous != 0 {
+            let prev_proc: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(previous) };
+            *slot = Some((hwnd, prev_proc));
+        }
+    });
+}
+
+pub(crate) fn lower_window(window: &slint::Window) {
+    let Some(hwnd) = window_hwnd(window) else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 pub(crate) fn setup_dpi() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 }
 
-pub(crate) fn choose_wallpaper(
+pub(crate) fn local_app_data_dir() -> Option<PathBuf> {
+    let known = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)
+            .ok()
+            .and_then(|raw| {
+                if raw.is_null() {
+                    return None;
+                }
+                let path = PathBuf::from(OsString::from_wide(raw.as_wide()));
+                CoTaskMemFree(Some(raw.0.cast()));
+                (!path.as_os_str().is_empty()).then_some(path)
+            })
+    };
+    known.or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+}
+
+pub(crate) fn set_start_with_windows(enabled: bool) -> std::io::Result<()> {
+    if enabled {
+        let exe = std::env::current_exe()?;
+        let mut wide = Vec::new();
+        wide.push(b'"' as u16);
+        wide.extend(exe.as_os_str().encode_wide());
+        wide.extend("\" --background\0".encode_utf16());
+        let bytes =
+            unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+        let mut key = HKEY::default();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY,
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(status.0 as i32));
+        }
+        let _guard = RegKeyGuard(key);
+        let status = unsafe { RegSetValueExW(key, RUN_VALUE, None, REG_SZ, Some(bytes)) };
+        if status != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(status.0 as i32));
+        }
+        Ok(())
+    } else {
+        let mut key = HKEY::default();
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, None, KEY_SET_VALUE, &mut key) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if status != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(status.0 as i32));
+        }
+        let _guard = RegKeyGuard(key);
+        let status = unsafe { RegDeleteValueW(key, RUN_VALUE) };
+        if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(status.0 as i32))
+        }
+    }
+}
+
+pub(crate) fn start_with_windows_enabled() -> bool {
+    let mut key = HKEY::default();
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, None, KEY_READ, &mut key) };
+    if status != ERROR_SUCCESS {
+        return false;
+    }
+    let _guard = RegKeyGuard(key);
+    let mut value_type = REG_VALUE_TYPE(0);
+    let mut size = 0u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            RUN_VALUE,
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut size),
+        )
+    };
+    status == ERROR_SUCCESS && value_type == REG_SZ && size > 2
+}
+
+pub(crate) fn copy_text_to_clipboard(text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let Some(bytes) = wide.len().checked_mul(std::mem::size_of::<u16>()) else {
+        return false;
+    };
+    let Ok(hmem) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }) else {
+        return false;
+    };
+    let locked = unsafe { GlobalLock(hmem) };
+    if locked.is_null() {
+        unsafe {
+            let _ = GlobalFree(Some(hmem));
+        }
+        return false;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(wide.as_ptr(), locked.cast::<u16>(), wide.len());
+        let _ = GlobalUnlock(hmem);
+    }
+    let mut opened = false;
+    for attempt in 0..3 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if !opened {
+        unsafe {
+            let _ = GlobalFree(Some(hmem));
+        }
+        return false;
+    }
+    let _clipboard = ClipboardGuard;
+    if unsafe { EmptyClipboard() }.is_err() {
+        unsafe {
+            let _ = GlobalFree(Some(hmem));
+        }
+        return false;
+    }
+    if unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))) }.is_err() {
+        unsafe {
+            let _ = GlobalFree(Some(hmem));
+        }
+        return false;
+    }
+    true
+}
+
+pub(crate) fn choose_wallpaper_async(
     window: &slint::Window,
     english: bool,
-) -> std::io::Result<Option<PathBuf>> {
-    let provider = window.window_handle();
-    let handle = provider
-        .window_handle()
-        .ok()
-        .and_then(|raw| match raw.as_raw() {
-            RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let mut path = vec![0u16; 32_768];
-    let mut options = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: handle,
-        lpstrFilter: w!("JPEG, PNG, WebP\0*.jpg;*.jpeg;*.png;*.webp\0"),
-        lpstrTitle: if english {
-            w!("Choose a wallpaper")
-        } else {
-            w!("เลือกภาพวอลเปเปอร์")
-        },
-        lpstrFile: PWSTR(path.as_mut_ptr()),
-        nMaxFile: path.len() as u32,
-        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-        ..Default::default()
+    reply: impl FnOnce(std::io::Result<Option<PathBuf>>) + Send + 'static,
+) -> std::io::Result<()> {
+    let owner = window_hwnd(window).map(|hwnd| hwnd.0 as isize);
+    std::thread::Builder::new()
+        .name("choose-wallpaper".into())
+        .spawn(move || {
+            let result = match unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            }
+            .ok()
+            {
+                Ok(()) => {
+                    let picked =
+                        pick_wallpaper_dialog(owner.map(|raw| HWND(raw as *mut _)), english);
+                    unsafe {
+                        CoUninitialize();
+                    }
+                    picked
+                }
+                Err(error) => Err(std::io::Error::other(error.to_string())),
+            };
+            reply(result);
+        })?;
+    Ok(())
+}
+
+fn pick_wallpaper_dialog(owner: Option<HWND>, english: bool) -> std::io::Result<Option<PathBuf>> {
+    let dialog: IFileOpenDialog = unsafe {
+        CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+            .map_err(|error| std::io::Error::other(error.to_string()))?
     };
-    if unsafe { GetOpenFileNameW(&mut options).as_bool() } {
-        let length = path
-            .iter()
-            .position(|&character| character == 0)
-            .unwrap_or(path.len());
-        return Ok(Some(PathBuf::from(OsString::from_wide(&path[..length]))));
+    let options = unsafe { dialog.GetOptions() }.unwrap_or_default();
+    unsafe {
+        dialog
+            .SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_DONTADDTORECENT)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
     }
-    let error = unsafe { CommDlgExtendedError() };
-    if error.0 == 0 {
-        Ok(None)
-    } else {
-        Err(std::io::Error::other(format!(
-            "Wallpaper file picker error {}",
-            error.0
-        )))
+    let filters = [COMDLG_FILTERSPEC {
+        pszName: if english {
+            w!("Images (JPEG, PNG, WebP)")
+        } else {
+            w!("ไฟล์ภาพ (JPEG, PNG, WebP)")
+        },
+        pszSpec: w!("*.jpg;*.jpeg;*.png;*.webp"),
+    }];
+    unsafe {
+        dialog
+            .SetFileTypes(&filters)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        dialog
+            .SetTitle(if english {
+                w!("Choose a wallpaper")
+            } else {
+                w!("เลือกภาพวอลเปเปอร์")
+            })
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+    }
+    match unsafe { dialog.Show(owner) } {
+        Ok(()) => {
+            let item = unsafe { dialog.GetResult() }
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let raw = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            if raw.is_null() {
+                return Ok(None);
+            }
+            let path = PathBuf::from(OsString::from_wide(unsafe { raw.as_wide() }));
+            unsafe {
+                CoTaskMemFree(Some(raw.0.cast()));
+            }
+            Ok(Some(path))
+        }
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => Ok(None),
+        Err(error) => Err(std::io::Error::other(error.to_string())),
     }
 }
 
@@ -445,6 +873,15 @@ pub(crate) fn pointer_panel_rect(dimensions: (i32, i32)) -> Option<Rect> {
         };
         GetMonitorInfoW(monitor, &mut monitor_info).ok().ok()?;
         let work = monitor_info.rcWork;
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        let scale = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x > 0
+        {
+            ((dpi_x * 100 + 48) / 96).max(100) as i32
+        } else {
+            GetScaleFactorForMonitor(monitor).map_or(100, |factor| factor.0.max(100))
+        };
         Some(panel_bounds(
             Rect {
                 x: work.left,
@@ -453,25 +890,23 @@ pub(crate) fn pointer_panel_rect(dimensions: (i32, i32)) -> Option<Rect> {
                 height: work.bottom - work.top,
             },
             dimensions,
-            GetScaleFactorForMonitor(monitor).map_or(100, |factor| factor.0.max(100)),
+            scale,
         ))
     }
 }
 
 pub(crate) fn present(window: &slint::Window, bounds: Option<Rect>) {
-    let provider = window.window_handle();
-    let Ok(raw) = provider.window_handle() else {
+    let Some(hwnd) = window_hwnd(window) else {
         return;
     };
-    let RawWindowHandle::Win32(handle) = raw.as_raw() else {
-        return;
-    };
-    let hwnd = HWND(handle.hwnd.get() as *mut _);
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let tool_style = (style & !(WS_EX_APPWINDOW.0 as isize)) | WS_EX_TOOLWINDOW.0 as isize;
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, tool_style);
-        let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE;
+        let mut flags = SWP_NOACTIVATE;
+        if tool_style != style {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, tool_style);
+            flags |= SWP_FRAMECHANGED;
+        }
         let _ = match bounds {
             Some(rect) => SetWindowPos(
                 hwnd,

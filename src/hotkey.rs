@@ -2,11 +2,16 @@ use std::fmt;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_DOWN, VK_END, VK_F1, VK_F24,
-    VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_SPACE, VK_UP,
+    VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_OEM_3, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RIGHT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 
-const NAMED_KEYS: [(&str, u16); 10] = [
+const NAMED_KEYS: [(&str, u16); 14] = [
     ("Space", VK_SPACE.0),
+    ("Tab", VK_TAB.0),
+    ("Backquote", VK_OEM_3.0),
+    ("Minus", VK_OEM_MINUS.0),
+    ("Equal", VK_OEM_PLUS.0),
     ("Insert", VK_INSERT.0),
     ("Home", VK_HOME.0),
     ("End", VK_END.0),
@@ -119,6 +124,20 @@ mod tests {
             "Ctrl+P+K",
         ] {
             assert!(Hotkey::parse(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn shortcut_supports_additional_named_keys() {
+        for (input, expected, vk) in [
+            ("Ctrl+Alt+tab", "Ctrl+Alt+Tab", VK_TAB.0),
+            ("Alt+Backquote", "Alt+Backquote", VK_OEM_3.0),
+            ("Ctrl+Minus", "Ctrl+Minus", VK_OEM_MINUS.0),
+            ("Win+Equal", "Win+Equal", VK_OEM_PLUS.0),
+        ] {
+            let parsed = Hotkey::parse(input).unwrap();
+            assert_eq!(parsed.key, vk);
+            assert_eq!(parsed.to_string(), expected);
         }
     }
 }
