@@ -27,6 +27,7 @@ export component SettingsSheet inherits Rectangle {
     in-out property <int> text-scale;
     in-out property <int> icon-style;
     in-out property <int> artwork;
+    in-out property <int> selected-wallpaper: -1;
     in property <bool> wallpaper-busy;
     in property <[ImportedWallpaper]> imported-wallpapers;
     in property <image> imported-preview;
@@ -48,7 +49,7 @@ export component SettingsSheet inherits Rectangle {
     private property <int> open-choice: -1;
     private property <length> nav-width: min(184px, max(94px, self.width / 4));
     private property <length> choice-height: open-choice == 0 ? 140px : open-choice >= 1 ? 106px : 0px;
-    private property <length> gallery-height: 374px + imported-wallpapers.length * 40px + (artwork >= 6 ? 128px : 0px);
+    private property <length> gallery-height: 416px + imported-wallpapers.length * 40px + (selected-wallpaper >= 6 ? 128px : 0px);
     pure function tr(th: string, en: string) -> string { return english ? en : th; }
     changed section => { content.content-y = 0px; root.open-choice = -1; }
 
@@ -473,14 +474,18 @@ export component SettingsSheet inherits Rectangle {
                 x: (index - floor(index / 3) * 3) * (parent.width + 7px) / 3;
                 y: floor(index / 3) * 121px;
                 border-radius: 10px;
-                border-width: root.artwork == index ? 2px : 0px;
+                border-width: root.selected-wallpaper == index ? 1.5px : 0px;
                 border-color: root.palette.accent;
-                background: root.palette.sidebar;
+                background: root.selected-wallpaper == index ? root.palette.selection : root.palette.sidebar;
                 Action {
                     x: 0px; y: 0px; width: parent.width; height: parent.height;
-                    description: title; quiet: true; active: root.artwork == index;
+                    description: title; quiet: true; active: root.selected-wallpaper == index;
                     border-radius: 10px; palette: root.palette; motion: root.animations;
-                    clicked => { root.artwork = index; root.clear-error(); }
+                    clicked => {
+                        root.selected-wallpaper = index;
+                        root.clear-error();
+                        root.preview-imported-wallpaper(-1);
+                    }
                 }
                 Rectangle {
                     x: 5px; y: 5px; width: parent.width - 10px; height: 73px;
@@ -490,52 +495,142 @@ export component SettingsSheet inherits Rectangle {
                         width: parent.width; height: parent.height; image-fit: cover;
                         accessible-role: none;
                     }
+                    if root.artwork == index : Rectangle {
+                        x: parent.width - self.width - 5px;
+                        y: 5px;
+                        height: 20px;
+                        border-radius: 10px;
+                        background: #10121dd9;
+                        border-width: 1px;
+                        border-color: #ffffff38;
+                        HorizontalLayout {
+                            padding-left: 7px; padding-right: 7px;
+                            Text {
+                                text: root.tr("แผง", "Panel");
+                                color: #ffffff;
+                                font-size: 10px * Typography.scale;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+                    }
                 }
                 Text {
                     x: 8px; y: 80px; width: max(1px, parent.width - 16px); height: 28px;
-                    text: title; color: root.artwork == index ? root.palette.accent : root.palette.ink;
+                    text: title; color: root.selected-wallpaper == index ? root.palette.accent : root.palette.ink;
                     font-size: 12px * Typography.scale; font-weight: 600;
                     horizontal-alignment: center; vertical-alignment: center; overflow: elide;
                     accessible-role: none;
                 }
             }
+            Rectangle {
+                x: 0px; y: 245px; width: parent.width; height: 38px;
+                border-radius: 10px;
+                background: root.palette.sidebar;
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 6px; spacing: 8px;
+                    alignment: stretch;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 80px;
+                        text: root.artwork < 0
+                            ? root.tr("พื้นหลังแผง: ใช้พื้นหลังธีม", "Panel background: Theme")
+                            : root.tr("พื้นหลังแผง: ใช้ภาพที่เลือก", "Panel background: Custom image");
+                        color: root.artwork >= 0 ? root.palette.ink : root.palette.muted;
+                        font-size: 12px * Typography.scale;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.artwork >= 0 : Rectangle {
+                        horizontal-stretch: 0;
+                        width: 124px;
+                        height: 38px;
+                        Action {
+                            x: 0px; y: 5px; width: parent.width; height: 28px;
+                            text: root.tr("ใช้พื้นหลังธีม", "Use theme");
+                            label-size: 12;
+                            palette: root.palette; motion: root.animations;
+                            clicked => { root.artwork = -1; root.clear-error(); }
+                        }
+                    }
+                }
+            }
             Action {
-                x: 0px; y: 253px; width: gallery.action-width; height: 34px;
-                text: root.tr("ใช้พื้นหลังธีม", "Use theme"); label-size: 13;
-                palette: root.palette; motion: root.animations; active: root.artwork < 0;
-                clicked => { root.artwork = -1; root.clear-error(); }
+                x: 0px; y: 293px; width: gallery.action-width; height: 36px;
+                text: root.tr("ตั้งบน Windows", "Set on Windows"); label-size: 13;
+                palette: root.palette; motion: root.animations;
+                primary: true;
+                enabled: root.selected-wallpaper >= 0 && !root.wallpaper-busy;
+                clicked => { root.apply-windows-wallpaper(root.selected-wallpaper); }
             }
             Action {
                 x: gallery.action-width + 6px;
-                y: 253px; width: gallery.action-width; height: 34px;
-                text: root.tr("ตั้งบน Windows", "Set on Windows"); label-size: 13;
+                y: 293px; width: gallery.action-width; height: 36px;
+                text: root.artwork == root.selected-wallpaper && root.selected-wallpaper >= 0
+                    ? root.tr("เลิกใช้กับแผง", "Remove from panel")
+                    : root.tr("ใช้กับแผง", "Use for panel");
+                label-size: 13;
                 palette: root.palette; motion: root.animations;
-                enabled: root.artwork >= 0 && !root.wallpaper-busy;
-                clicked => { root.apply-windows-wallpaper(root.artwork); }
+                active: root.artwork == root.selected-wallpaper && root.selected-wallpaper >= 0;
+                enabled: root.selected-wallpaper >= 0;
+                clicked => {
+                    root.artwork = (root.artwork == root.selected-wallpaper) ? -1 : root.selected-wallpaper;
+                    root.clear-error();
+                }
             }
             Action {
                 x: (gallery.action-width + 6px) * 2;
-                y: 253px; width: gallery.action-width; height: 34px;
+                y: 293px; width: gallery.action-width; height: 36px;
                 text: root.tr("นำเข้าภาพ", "Import image"); label-size: 13;
                 palette: root.palette; motion: root.animations;
                 enabled: !root.wallpaper-busy;
                 clicked => { root.clear-error(); root.import-wallpaper(); }
             }
             if root.imported-wallpapers.length > 0 || root.wallpaper-busy : Text {
-                y: 302px; width: parent.width; height: 22px;
+                y: 344px; width: parent.width; height: 22px;
                 text: root.wallpaper-busy ? root.tr("กำลังประมวลผลภาพ…", "Processing image…") : root.tr("ภาพที่นำเข้า", "Imported images");
                 color: root.palette.muted; vertical-alignment: center; font-size: 14px * Typography.scale;
             }
             for entry[index] in root.imported-wallpapers : Rectangle {
-                y: 331px + index * 40px; width: parent.width; height: 34px;
-                Action {
+                y: 373px + index * 40px; width: parent.width; height: 34px;
+                Rectangle {
                     x: 0px; y: 0px; width: max(1px, parent.width - 40px); height: parent.height;
-                    text: entry.label; align-start: true; palette: root.palette; motion: root.animations;
-                    active: root.artwork == entry.id; label-size: 13;
-                    clicked => {
-                        root.artwork = entry.id;
-                        root.clear-error();
-                        root.preview-imported-wallpaper(entry.id);
+                    border-radius: 9px;
+                    border-width: root.selected-wallpaper == entry.id ? 1.5px : 0px;
+                    border-color: root.palette.accent;
+                    Action {
+                        x: 0px; y: 0px; width: parent.width; height: parent.height;
+                        text: entry.label; align-start: true; palette: root.palette; motion: root.animations;
+                        active: root.selected-wallpaper == entry.id; label-size: 13;
+                        clicked => {
+                            root.selected-wallpaper = entry.id;
+                            root.clear-error();
+                            root.preview-imported-wallpaper(entry.id);
+                        }
+                    }
+                    if root.artwork == entry.id : Rectangle {
+                        x: parent.width - self.width - 8px;
+                        y: (parent.height - self.height) / 2;
+                        height: 20px;
+                        border-radius: 10px;
+                        background: #10121dd9;
+                        border-width: 1px;
+                        border-color: #ffffff38;
+                        HorizontalLayout {
+                            padding-left: 7px; padding-right: 7px;
+                            Text {
+                                text: root.tr("แผง", "Panel");
+                                color: #ffffff;
+                                font-size: 10px * Typography.scale;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
                     }
                 }
                 Action {
@@ -546,8 +641,8 @@ export component SettingsSheet inherits Rectangle {
                     clicked => { root.delete-imported-wallpaper(entry.id); }
                 }
             }
-            if root.artwork >= 6 : Rectangle {
-                y: 334px + root.imported-wallpapers.length * 40px;
+            if root.selected-wallpaper >= 6 : Rectangle {
+                y: 376px + root.imported-wallpapers.length * 40px;
                 width: parent.width; height: 115px; border-radius: 8px; clip: true;
                 Image {
                     source: root.imported-preview;
@@ -581,7 +676,9 @@ export component SettingsSheet inherits Rectangle {
             root.double-click-open = true; root.hide-desktop-icons = false;
             root.auto-check-updates = true;
             root.shortcut = "Ctrl+Alt+Space";
-            root.font-choice = 0; root.text-scale = 0; root.icon-style = 0; root.artwork = -1;
+            root.font-choice = 0; root.text-scale = 0; root.icon-style = 0;
+            root.artwork = -1; root.selected-wallpaper = 0;
+            root.preview-imported-wallpaper(-1);
             root.clear-error(); root.preview-theme(0);
         }
     }

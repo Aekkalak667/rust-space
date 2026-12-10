@@ -220,6 +220,7 @@ export component Panel inherits Window {
     private property <int> draft-text-scale;
     private property <int> draft-icon-style;
     private property <int> draft-artwork;
+    private property <int> draft-selected-wallpaper;
     private property <string> draft-shortcut;
     private property <bool> display-english: dialog == 1 ? draft-english : english;
     private property <bool> reveal-grid: true;
@@ -293,7 +294,11 @@ export component Panel inherits Window {
 
     public function focus-search() { search-input.focus(); }
     public function reset-scroll() { scroller.content-y = 0px; }
-    public function select-imported-wallpaper(index: int) { draft-artwork = index; }
+    public function select-imported-wallpaper(index: int) { draft-selected-wallpaper = index; }
+    public function clear-deleted-wallpaper(id: int) {
+        if (draft-selected-wallpaper == id) { draft-selected-wallpaper = 0; }
+        if (draft-artwork == id) { draft-artwork = -1; }
+    }
     public function close-dialog() {
         if (dialog == 1) { preview-theme(theme-index); }
         dialog = 0;
@@ -320,7 +325,8 @@ export component Panel inherits Window {
         draft-text-scale = text-scale;
         draft-icon-style = icon-style;
         draft-artwork = artwork;
-        preview-imported-wallpaper(draft-artwork);
+        draft-selected-wallpaper = artwork >= 0 ? artwork : 0;
+        preview-imported-wallpaper(draft-selected-wallpaper);
         dialog = 1;
     }
 
@@ -1458,6 +1464,7 @@ export component Panel inherits Window {
                     shortcut <=> root.draft-shortcut; font-choice <=> root.draft-font;
                     text-scale <=> root.draft-text-scale; icon-style <=> root.draft-icon-style;
                     artwork <=> root.draft-artwork;
+                    selected-wallpaper <=> root.draft-selected-wallpaper;
                     wallpaper-busy: root.wallpaper-busy;
                     imported-wallpapers: root.imported-wallpapers; imported-preview: root.imported-preview;
                     error: root.dialog-error;

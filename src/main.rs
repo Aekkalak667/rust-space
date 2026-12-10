@@ -989,7 +989,7 @@ impl Application {
     }
 
     fn apply_windows_wallpaper(&self, index: i32) {
-        if self.panel.get_wallpaper_busy() || self.picker_open.get() {
+        if index < 0 || self.panel.get_wallpaper_busy() || self.picker_open.get() {
             return;
         }
         let Some(directory) = self.wallpaper_directory() else {
@@ -1122,15 +1122,12 @@ impl Application {
         self.sync_imported_wallpapers();
         if self.previewed_imported.get() == id {
             self.preview_imported_wallpaper(-1);
-            if self.panel.get_dialog() == 1 {
-                self.panel.invoke_select_imported_wallpaper(-1);
-            }
+        }
+        if self.panel.get_dialog() == 1 {
+            self.panel.invoke_clear_deleted_wallpaper(id);
         }
         if was_active {
             self.panel.set_artwork(-1);
-            if self.panel.get_dialog() == 1 {
-                self.panel.invoke_select_imported_wallpaper(-1);
-            }
             self.sync_wallpaper();
         }
     }
@@ -1248,7 +1245,7 @@ impl Application {
             }
         }
         if applied {
-            self.sync_wallpaper();
+            self.wallpaper_changed();
         }
     }
 
