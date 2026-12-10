@@ -289,7 +289,7 @@ export component SettingsSheet inherits Rectangle {
                 }
             }
             Action {
-                y: 253px; width: gallery.action-width; height: 33px;
+                x: 0px; y: 253px; width: gallery.action-width; height: 33px;
                 text: root.tr("ใช้พื้นหลังธีม", "Use theme");
                 palette: root.palette; motion: root.animations; active: root.artwork < 0;
                 clicked => { root.artwork = -1; root.clear-error(); }

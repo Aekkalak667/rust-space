@@ -61,6 +61,7 @@ export component Panel inherits Window {
     in property <image> original-icon;
     in property <image> adjusted-icon;
     in property <bool> can-reduce-icon;
+    in property <bool> icon-border-removed;
     in-out property <bool> reduce-icon;
     in property <[DesktopTile]> tiles;
     in property <int> tile-count;
@@ -607,14 +608,17 @@ export component Panel inherits Window {
                         }
                     }
                     if root.can-reduce-icon : Action {
-                        x: 17px; y: 170px; width: min(164px, parent.width - 34px); height: 31px;
-                        text: root.reduce-icon ? root.tr("✓ ลดพื้นขาว", "✓ Reduce white background") : root.tr("ลดพื้นขาว", "Reduce white background");
+                        x: 17px; y: 170px; width: min(218px, parent.width - 34px); height: 31px;
+                        text: root.tr("ลดพื้นขาว", "Reduce white background");
+                        drawing: root.reduce-icon ? Icons.check : "";
                         palette: root.palette; motion: root.animations; active: root.reduce-icon; label-size: 12;
                         clicked => { root.reduce-icon = !root.reduce-icon; }
                     }
                     if !root.can-reduce-icon : Text {
                         x: 17px; y: 175px; width: parent.width - 34px;
-                        text: root.tr("ไอคอนนี้ไม่มีพื้นขาวที่ลดได้", "No removable white background detected.");
+                        text: root.icon-border-removed
+                            ? root.tr("ล้างขอบขาวให้อัตโนมัติแล้ว", "White border removed automatically.")
+                            : root.tr("ไอคอนนี้ไม่มีพื้นขาวที่ลดได้", "No removable white background detected.");
                         color: root.palette.muted; font-size: 13px * Typography.scale; overflow: elide;
                     }
                     Action {

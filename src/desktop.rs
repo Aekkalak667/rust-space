@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, Interface, PCWSTR, Result};
 
 use crate::catalog::FileMeta;
+use crate::icon_treatment::{normalize_premultiplied_alpha, remove_invalid_shell_border};
 
 pub(crate) enum Command {
     Refresh(u64),
@@ -68,6 +69,7 @@ pub(crate) struct IconPixels {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) rgba: Vec<u8>,
+    pub(crate) border_removed: bool,
 }
 
 pub(crate) struct ShellSender {
@@ -379,35 +381,30 @@ fn read_icon(id: &Pidl, edge: i32) -> Option<IconPixels> {
         {
             return None;
         }
-        let mut visible = false;
         for pixel in rgba.chunks_exact_mut(4) {
             pixel.swap(0, 2);
-            visible |= pixel[3] > 0;
         }
-        if !visible {
-            return None;
-        }
+        let mut pixels = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
+        let border_removed = remove_invalid_shell_border(&mut pixels);
+        normalize_premultiplied_alpha(&mut pixels);
         if width.max(height) > edge {
             let ratio = f64::from(edge) / f64::from(width.max(height));
             let target_width = (f64::from(width) * ratio).round().max(1.0) as u32;
             let target_height = (f64::from(height) * ratio).round().max(1.0) as u32;
-            let original = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
-            let resized = image::imageops::resize(
-                &original,
+            pixels = image::imageops::resize(
+                &pixels,
                 target_width,
                 target_height,
                 image::imageops::FilterType::Lanczos3,
             );
-            return Some(IconPixels {
-                width: target_width,
-                height: target_height,
-                rgba: resized.into_raw(),
-            });
+            normalize_premultiplied_alpha(&mut pixels);
         }
-        Some(IconPixels {
-            width: width as u32,
-            height: height as u32,
-            rgba,
+        let has_artwork = pixels.pixels().any(|pixel| pixel.0[3] > 0);
+        has_artwork.then(|| IconPixels {
+            width: pixels.width(),
+            height: pixels.height(),
+            rgba: pixels.into_raw(),
+            border_removed,
         })
     }
 }
@@ -441,6 +438,11 @@ mod tests {
         {
             assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
             assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] > 0));
+            assert!(
+                icon.rgba
+                    .chunks_exact(4)
+                    .all(|pixel| pixel[..3].iter().all(|channel| *channel <= pixel[3]))
+            );
         }
     }
 }

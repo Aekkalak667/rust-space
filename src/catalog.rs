@@ -196,6 +196,7 @@ pub(crate) struct Entry {
     pub(crate) tile: DesktopTile,
     pub(crate) icon_requested: bool,
     pub(crate) original_icon: slint::Image,
+    pub(crate) icon_border_removed: bool,
 }
 
 #[cfg(test)]

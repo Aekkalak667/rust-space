@@ -208,6 +208,8 @@ impl Application {
                 .unwrap_or_else(|| entry.original_icon.clone()),
         );
         self.panel.set_can_reduce_icon(adjusted.is_some());
+        self.panel
+            .set_icon_border_removed(entry.icon_border_removed);
         self.panel.set_reduce_icon(
             adjusted.is_some() && self.preferences.borrow().reduced_icons.contains(key),
         );
@@ -1149,6 +1151,7 @@ impl Application {
                                     tile,
                                     icon_requested: false,
                                     original_icon: Image::default(),
+                                    icon_border_removed: false,
                                 }
                             })
                             .collect();
@@ -1192,6 +1195,7 @@ impl Application {
                     icon.height,
                 );
                 entry.original_icon = Image::from_rgba8_premultiplied(pixels);
+                entry.icon_border_removed = icon.border_removed;
                 entry.tile.icon = entry
                     .file
                     .identity
@@ -1212,6 +1216,7 @@ impl Application {
                     let entry = &mut session.entries[old_index];
                     entry.tile.icon = Image::default();
                     entry.original_icon = Image::default();
+                    entry.icon_border_removed = false;
                     entry.tile.has_icon = false;
                     entry.icon_requested = false;
                     evicted.push(old_index);
