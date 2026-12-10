@@ -6,7 +6,11 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{catalog::Category, hotkey::Hotkey, theme::Theme};
+use crate::{
+    catalog::{Category, FIRST_CUSTOM, default_categories},
+    hotkey::Hotkey,
+    theme::Theme,
+};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,7 +71,7 @@ pub(crate) struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             theme: Theme::Graphite,
             english: false,
             compact_sidebar: false,
@@ -80,7 +84,7 @@ impl Default for Preferences {
             artwork: -1,
             imported_wallpapers: Vec::new(),
             reduced_icons: BTreeSet::new(),
-            categories: Vec::new(),
+            categories: default_categories(),
         }
     }
 }
@@ -97,8 +101,26 @@ impl Preferences {
     pub(crate) fn load(path: Option<&Path>) -> Self {
         path.and_then(|path| fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .filter(|settings| settings.version == 1)
+            .and_then(Self::migrate)
             .unwrap_or_default()
+    }
+
+    fn migrate(mut self) -> Option<Self> {
+        match self.version {
+            1 => {
+                let mut categories = default_categories();
+                categories.extend(
+                    self.categories
+                        .into_iter()
+                        .filter(|category| category.id >= FIRST_CUSTOM),
+                );
+                self.categories = categories;
+                self.version = 2;
+                Some(self)
+            }
+            2 => Some(self),
+            _ => None,
+        }
     }
 
     pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
@@ -135,7 +157,22 @@ mod tests {
             .push(Category::new(3, "งาน".into(), 0, 0, None));
         let bytes = serde_json::to_vec(&settings).unwrap();
         let restored: Preferences = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(restored.categories[0].name, "งาน");
+        assert_eq!(restored.categories.last().unwrap().name, "งาน");
         assert_eq!(restored.theme, Theme::Graphite);
+    }
+
+    #[test]
+    fn upgrades_legacy_categories_once_and_preserves_deletions() {
+        let old = r#"{"version":1,"categories":[{"id":3,"name":"งาน","color":0,"glyph":0,"rule":"pdf","members":[]}]}"#;
+        let mut current = serde_json::from_str::<Preferences>(old)
+            .unwrap()
+            .migrate()
+            .unwrap();
+        assert_eq!(current.categories.len(), 3);
+        assert_eq!(current.categories[2].extensions(), "pdf");
+        current.categories.remove(1);
+        let restored: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&current).unwrap()).unwrap();
+        assert_eq!(restored.migrate().unwrap().categories.len(), 2);
     }
 }

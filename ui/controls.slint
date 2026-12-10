@@ -34,7 +34,9 @@ export component Action inherits Rectangle {
     in property <length> icon-size: 18px;
     in property <bool> align-start;
     in property <bool> symbol-font;
+    out property <bool> engaged: hit.has-hover || keyboard.has-focus;
     callback clicked();
+    public function take-focus() { keyboard.focus(); }
 
     border-radius: 9px;
     border-width: keyboard.has-focus ? 1px : 0px;
@@ -187,7 +189,13 @@ export component CategoryRow inherits Rectangle {
     in property <bool> active;
     in property <bool> enabled: true;
     in property <bool> motion: true;
+    in property <bool> manageable;
+    in property <bool> menu-open;
+    in property <string> menu-description;
     callback clicked();
+    callback open-options();
+
+    private property <bool> show-options: manageable && enabled && (pointer.has-hover || keys.has-focus || options.engaged || menu-open);
 
     border-radius: 9px;
     border-width: keys.has-focus ? 1px : 0px;
@@ -203,6 +211,10 @@ export component CategoryRow inherits Rectangle {
         height: parent.height;
         enabled: root.enabled;
         key-pressed(event) => {
+            if (root.manageable && event.text == Key.F10 && event.modifiers.shift) {
+                root.open-options();
+                return accept;
+            }
             if (event.text == Key.Return || event.text == " ") {
                 root.clicked();
                 return accept;
@@ -210,7 +222,7 @@ export component CategoryRow inherits Rectangle {
             return reject;
         }
         Rectangle {
-            x: root.compact ? (parent.width - self.width) / 2 : 9px;
+            x: root.compact ? (root.show-options ? 2px : (parent.width - self.width) / 2) : 9px;
             y: (parent.height - self.height) / 2;
             width: 18px;
             height: 18px;
@@ -235,7 +247,7 @@ export component CategoryRow inherits Rectangle {
 
         if !root.compact : Text {
             x: 38px;
-            width: max(1px, parent.width - 71px);
+            width: max(1px, parent.width - (root.show-options ? 97px : 71px));
             height: parent.height;
             text: root.name;
             color: root.active ? root.palette.accent : root.palette.ink;
@@ -245,7 +257,7 @@ export component CategoryRow inherits Rectangle {
         }
 
         if !root.compact : Text {
-            x: parent.width - 36px;
+            x: parent.width - (root.show-options ? 65px : 36px);
             width: 27px;
             height: parent.height;
             text: root.count;
@@ -258,6 +270,24 @@ export component CategoryRow inherits Rectangle {
             enabled: root.enabled;
             mouse-cursor: MouseCursor.pointer;
             clicked => { root.clicked(); }
+            pointer-event(event) => {
+                if (root.manageable && event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
+                    root.open-options();
+                }
+            }
+        }
+        options := Action {
+            x: parent.width - self.width - (root.compact ? 1px : 4px);
+            y: (parent.height - self.height) / 2;
+            width: root.compact ? 21px : 27px; height: 28px;
+            visible: root.manageable;
+            enabled: root.enabled && root.manageable;
+            opacity: root.show-options ? 1 : 0;
+            animate opacity { duration: root.motion ? 110ms : 0ms; easing: ease-out; }
+            drawing: Icons.more; icon-size: root.compact ? 15px : 18px;
+            description: root.menu-description;
+            palette: root.palette; quiet: true; active: root.menu-open; motion: root.motion;
+            clicked => { root.open-options(); }
         }
     }
 }

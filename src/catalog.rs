@@ -9,6 +9,9 @@ pub(crate) const ALL: i32 = 0;
 pub(crate) const PDF: i32 = 1;
 pub(crate) const PICTURES: i32 = 2;
 pub(crate) const FIRST_CUSTOM: i32 = 3;
+const PICTURE_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "heic", "avif", "svg",
+];
 
 pub(crate) const PALETTE: [[u8; 3]; 8] = [
     [176, 153, 245],
@@ -22,12 +25,77 @@ pub(crate) const PALETTE: [[u8; 3]; 8] = [
 ];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ExtensionRule {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl ExtensionRule {
+    pub(crate) fn parse(input: &str) -> Option<Self> {
+        let mut extensions = Vec::new();
+        for token in input
+            .split(|ch: char| ch == ',' || ch.is_whitespace())
+            .filter(|token| !token.is_empty())
+        {
+            let extension = rule_extension(token)?;
+            if !extensions.contains(&extension) {
+                extensions.push(extension);
+            }
+        }
+        match extensions.len() {
+            0 => None,
+            1 => extensions.pop().map(Self::Single),
+            _ => Some(Self::Multiple(extensions)),
+        }
+    }
+
+    fn matches(&self, extension: &str) -> bool {
+        match self {
+            Self::Single(rule) => rule == extension,
+            Self::Multiple(rules) => rules.iter().any(|rule| rule == extension),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Single(rule) => rule.clone(),
+            Self::Multiple(rules) => rules.join(", "),
+        }
+    }
+}
+
+pub(crate) fn default_categories() -> Vec<Category> {
+    vec![
+        Category::new(
+            PDF,
+            "PDF".into(),
+            2,
+            3,
+            Some(ExtensionRule::Single("pdf".into())),
+        ),
+        Category::new(
+            PICTURES,
+            String::new(),
+            3,
+            10,
+            Some(ExtensionRule::Multiple(
+                PICTURE_EXTENSIONS
+                    .iter()
+                    .map(|extension| (*extension).into())
+                    .collect(),
+            )),
+        ),
+    ]
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Category {
     pub(crate) id: i32,
     pub(crate) name: String,
     pub(crate) color: usize,
     pub(crate) glyph: usize,
-    rule: Option<String>,
+    rule: Option<ExtensionRule>,
     members: BTreeSet<String>,
 }
 
@@ -37,7 +105,7 @@ impl Category {
         name: String,
         color: usize,
         glyph: usize,
-        rule: Option<String>,
+        rule: Option<ExtensionRule>,
     ) -> Self {
         Self {
             id,
@@ -53,9 +121,40 @@ impl Category {
         self.rule.is_none()
     }
 
+    pub(crate) fn name(&self, english: bool) -> &str {
+        if self.id == PICTURES && self.name.is_empty() {
+            if english {
+                "Pictures"
+            } else {
+                "รูปภาพ"
+            }
+        } else {
+            &self.name
+        }
+    }
+
+    pub(crate) fn extensions(&self) -> String {
+        self.rule
+            .as_ref()
+            .map_or_else(String::new, ExtensionRule::label)
+    }
+
+    pub(crate) fn change_rule(&mut self, rule: Option<ExtensionRule>, current_entries: &[Entry]) {
+        if let Some(previous) = self.rule.as_ref().filter(|_| rule.is_none()) {
+            self.members.extend(
+                current_entries
+                    .iter()
+                    .map(|entry| &entry.file)
+                    .filter(|file| previous.matches(&file.extension))
+                    .filter_map(|file| file.identity.clone()),
+            );
+        }
+        self.rule = rule;
+    }
+
     pub(crate) fn contains(&self, file: &FileMeta) -> bool {
-        if let Some(extension) = &self.rule {
-            file.extension == *extension
+        if let Some(rule) = &self.rule {
+            rule.matches(&file.extension)
         } else {
             file.identity
                 .as_ref()
@@ -169,31 +268,6 @@ impl FileMeta {
         }
     }
 
-    pub(crate) fn matches_category(&self, id: i32, custom: &[Category]) -> bool {
-        match id {
-            ALL => true,
-            PDF => self.extension == "pdf",
-            PICTURES => matches!(
-                self.extension.as_str(),
-                "jpg"
-                    | "jpeg"
-                    | "png"
-                    | "webp"
-                    | "gif"
-                    | "bmp"
-                    | "tif"
-                    | "tiff"
-                    | "heic"
-                    | "avif"
-                    | "svg"
-            ),
-            _ => custom
-                .iter()
-                .find(|category| category.id == id)
-                .is_some_and(|category| category.contains(self)),
-        }
-    }
-
     pub(crate) fn matches_terms(&self, terms: &[&str]) -> bool {
         terms.iter().all(|term| self.searchable.contains(term))
     }
@@ -225,8 +299,9 @@ mod tests {
             Some("C:\\Desktop\\archive.pdf"),
             true,
         );
-        assert!(pdf.matches_category(PDF, &[]));
-        assert!(!folder.matches_category(PDF, &[]));
+        let defaults = default_categories();
+        assert!(defaults[0].contains(&pdf));
+        assert!(!defaults[0].contains(&folder));
         assert!(pdf.matches_terms(&["เอกสาร"]));
         assert_eq!(pdf.tile().badge, "PDF");
         assert_eq!(folder.tile().kind, TileKind::Folder);
@@ -273,5 +348,42 @@ mod tests {
     fn rules_accept_dot_and_uppercase_and_reject_non_extensions() {
         assert_eq!(rule_extension(" .PDF "), Some("pdf".into()));
         assert_eq!(rule_extension("*.pdf"), None);
+        assert_eq!(
+            ExtensionRule::parse("jpg, .PNG jpg").unwrap().label(),
+            "jpg, png"
+        );
+        assert!(ExtensionRule::parse("jpg, *.png").is_none());
+    }
+
+    #[test]
+    fn changing_a_rule_preserves_saved_and_current_members() {
+        let mut category = Category::new(3, "Work".into(), 0, 0, None);
+        let previous = FileMeta::new(
+            "note.txt".into(),
+            Some("previous".into()),
+            Some("note.txt"),
+            false,
+        );
+        category.add("previous");
+        let matched = FileMeta::new(
+            "report.pdf".into(),
+            Some("matched".into()),
+            Some("report.pdf"),
+            false,
+        );
+        let entries = [Entry {
+            tile: matched.tile(),
+            file: matched,
+            icon_requested: false,
+            original_icon: slint::Image::default(),
+            icon_border_removed: false,
+        }];
+        category.change_rule(ExtensionRule::parse("pdf"), &entries);
+        assert!(!category.contains(&previous));
+        assert!(category.contains(&entries[0].file));
+        category.change_rule(None, &entries);
+        assert!(category.is_manual());
+        assert!(category.contains(&previous));
+        assert!(category.contains(&entries[0].file));
     }
 }

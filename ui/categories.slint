@@ -10,20 +10,31 @@ export struct CategoryTile {
     manual: bool,
 }
 
+export struct CategoryDraft {
+    id: int,
+    name: string,
+    manual: bool,
+    extensions: string,
+    color-index: int,
+    glyph-index: int,
+}
+
 export component CategoryEditor inherits Rectangle {
     in property <Palette> palette;
     in property <bool> english;
     in property <bool> motion: true;
     in property <string> error;
     in property <[string]> glyphs;
-    callback submit(string, bool, string, int, int);
+    in property <CategoryDraft> initial;
+    callback submit(CategoryDraft);
     callback cancel();
     callback clear-error();
 
-    private property <bool> manual: true;
+    private property <bool> editing: initial.id > 0;
+    private property <bool> manual: initial.manual;
     private property <bool> organization-open;
-    private property <int> color-choice;
-    private property <int> glyph-choice;
+    private property <int> color-choice: initial.color-index;
+    private property <int> glyph-choice: initial.glyph-index;
     private property <[color]> colors: [#b099f5, #90d6b8, #ffb38e, #9dc7ff, #f0aacf, #f9d380, #bec8d9, #b6d58d];
     private property <color> category-color: colors[color-choice];
     private property <[string]> methods: [tr("จัดเอง", "Manual"), tr("ตามนามสกุลไฟล์", "By file extension")];
@@ -32,7 +43,10 @@ export component CategoryEditor inherits Rectangle {
     pure function tr(th: string, en: string) -> string { return english ? en : th; }
 
     function create-category() {
-        root.submit(name-input.text, root.manual, suffix.text, root.color-choice, root.glyph-choice);
+        root.submit({
+            id: root.initial.id, name: name-input.text, manual: root.manual, extensions: suffix.text,
+            color-index: root.color-choice, glyph-index: root.glyph-choice
+        });
     }
 
     background: palette.panel;
@@ -52,14 +66,15 @@ export component CategoryEditor inherits Rectangle {
     }
     Text {
         x: 76px; y: 19px; width: max(1px, parent.width - 142px); height: 42px;
-        text: root.tr("เพิ่มหมวด", "Add category"); color: root.palette.ink;
+        text: root.editing ? root.tr("แก้ไขหมวด", "Edit category") : root.tr("เพิ่มหมวด", "Add category");
+        color: root.palette.ink;
         font-size: 23px * Typography.scale; font-weight: 690;
         vertical-alignment: center; overflow: elide;
     }
     Action {
         x: parent.width - 60px; y: 21px; width: 38px; height: 38px;
         drawing: Icons.close; icon-size: 16px;
-        description: root.tr("ปิดหน้าสร้างหมวด", "Close add category");
+        description: root.tr("ปิดฟอร์มหมวด", "Close category form");
         quiet: true; palette: root.palette; motion: root.motion;
         clicked => { root.cancel(); }
     }
@@ -95,6 +110,7 @@ export component CategoryEditor inherits Rectangle {
                 name-input := TextInput {
                     x: 12px; y: 0px; width: parent.width - 24px; height: parent.height;
                     single-line: true; vertical-alignment: center; color: root.palette.ink;
+                    text: root.initial.name;
                     accessible-label: root.tr("ชื่อหมวด", "Category name");
                     font-size: 14px * Typography.scale;
                     edited => { root.clear-error(); }
@@ -148,7 +164,7 @@ export component CategoryEditor inherits Rectangle {
             width: parent.width; height: root.manual ? 0px : 64px;
             Text {
                 x: 0px; y: 0px; width: parent.width; height: 22px;
-                text: root.tr("นามสกุลไฟล์", "File extension");
+                text: root.tr("นามสกุลไฟล์", "File extensions");
                 color: root.palette.muted; font-size: 13px * Typography.scale;
                 font-weight: 620; vertical-alignment: center; overflow: elide;
             }
@@ -160,14 +176,15 @@ export component CategoryEditor inherits Rectangle {
                 Text {
                     x: 12px; y: 0px; width: parent.width - 24px; height: parent.height;
                     visible: suffix.text == "";
-                    text: root.tr("เช่น pdf", "e.g. pdf");
+                    text: root.tr("เช่น jpg, png, webp", "e.g. jpg, png, webp");
                     color: root.palette.muted; vertical-alignment: center;
                     font-size: 14px * Typography.scale; overflow: elide;
                 }
                 suffix := TextInput {
                     x: 12px; y: 0px; width: parent.width - 24px; height: parent.height;
                     single-line: true; vertical-alignment: center; color: root.palette.ink;
-                    accessible-label: root.tr("นามสกุลไฟล์", "File extension");
+                    text: root.initial.extensions;
+                    accessible-label: root.tr("นามสกุลไฟล์", "File extensions");
                     font-size: 14px * Typography.scale;
                     edited => { root.clear-error(); }
                     accepted => { root.create-category(); }
@@ -259,7 +276,8 @@ export component CategoryEditor inherits Rectangle {
     }
     Action {
         x: parent.width - 130px; y: parent.height - 57px; width: 108px; height: 40px;
-        text: root.tr("สร้างหมวด", "Create"); primary: true; palette: root.palette; motion: root.motion;
+        text: root.editing ? root.tr("บันทึก", "Save") : root.tr("สร้างหมวด", "Create");
+        primary: true; palette: root.palette; motion: root.motion;
         clicked => { root.create-category(); }
     }
 }

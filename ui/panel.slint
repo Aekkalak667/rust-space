@@ -1,9 +1,9 @@
 import { Action, CategoryRow, Palette, ScrollThumb, Typography } from "./controls.slint";
-import { AssignSheet, CategoryEditor, CategoryTile } from "./categories.slint";
+import { AssignSheet, CategoryDraft, CategoryEditor, CategoryTile } from "./categories.slint";
 import { SettingsSheet, ImportedWallpaper } from "./settings.slint";
 import { ControlIcon, FileArtwork, Icons, TileKind } from "./artwork.slint";
 import "./fonts/Anuphan.ttf";
-export { Palette, CategoryTile }
+export { Palette, CategoryDraft, CategoryTile }
 export { ImportedWallpaper }
 export { TileKind }
 
@@ -68,6 +68,7 @@ export component Panel inherits Window {
     in property <int> tile-start;
     in property <[CategoryTile]> categories;
     in property <[string]> category-glyphs;
+    in-out property <CategoryDraft> category-draft;
     in property <[CategoryTile]> targets;
     in property <int> active-category;
     in property <string> active-name;
@@ -110,6 +111,11 @@ export component Panel inherits Window {
     private property <bool> reveal-grid: true;
     private property <bool> reveal-dialog: true;
     private property <float> effective-scale: [1.0, 1.1, 1.25][dialog == 1 ? draft-text-scale : text-scale];
+    private property <int> category-menu-id: -1;
+    private property <string> category-menu-name;
+    private property <length> category-menu-y;
+    private property <int> pending-delete-id: -1;
+    private property <string> pending-delete-name;
 
     callback dismiss();
     callback search-changed();
@@ -121,7 +127,9 @@ export component Panel inherits Window {
     callback visible-icons();
     callback preview-theme(int);
     callback save-preferences(SettingsDraft);
-    callback create-category(string, bool, string, int, int);
+    callback edit-category(int);
+    callback save-category(CategoryDraft);
+    callback delete-category(int);
     callback selection-toggled();
     callback select-visible();
     callback start-import();
@@ -143,8 +151,15 @@ export component Panel inherits Window {
     public function close-dialog() {
         if (dialog == 1) { preview-theme(theme-index); }
         dialog = 0;
+        pending-delete-id = -1;
         clear-dialog-error();
         focus-search();
+    }
+
+    function open-category-menu(id: int, name: string, y: length) {
+        root.category-menu-id = id;
+        root.category-menu-name = name;
+        root.category-menu-y = y;
     }
 
     function open-settings() {
@@ -162,6 +177,7 @@ export component Panel inherits Window {
     }
 
     changed first-visible => { root.visible-icons(); }
+    changed expanded => { if (!root.expanded) { root.category-menu-id = -1; } }
     changed effective-scale => { Typography.scale = root.effective-scale; }
     changed active-category => {
         if (root.animations && root.expanded) {
@@ -199,12 +215,13 @@ export component Panel inherits Window {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(event) => {
-            if (root.dialog == 0 && event.modifiers.control && (event.text == "f" || event.text == "F")) {
+            if (root.dialog == 0 && root.category-menu-id < 0 && event.modifiers.control && (event.text == "f" || event.text == "F")) {
                 root.focus-search();
                 return accept;
             }
             if (event.text == Key.Escape) {
-                if (root.dialog != 0) { root.close-dialog(); }
+                if (root.category-menu-id >= 0) { root.category-menu-id = -1; root.focus-search(); }
+                else if (root.dialog != 0) { root.close-dialog(); }
                 else if (root.selection-mode) { root.selection-toggled(); }
                 else { root.dismiss(); }
                 return accept;
@@ -333,10 +350,18 @@ export component Panel inherits Window {
                     for row[index] in root.categories : CategoryRow {
                         x: 0; y: index * 45px; width: parent.width; height: 41px;
                         name: row.name; symbol: row.glyph; indicator: row.indicator; count: row.count;
-                        drawing: row.id == 0 ? Icons.grid : row.id == 1 ? Icons.document : row.id == 2 ? Icons.wallpaper : "";
+                        drawing: row.id == 0 ? Icons.grid
+                            : row.id == 1 && row.glyph == "▤" ? Icons.document
+                            : row.id == 2 && row.glyph == "◈" ? Icons.wallpaper : "";
                         compact: root.compact; palette: root.palette; motion: root.animations;
                         enabled: root.dialog == 0; active: root.active-category == row.id;
+                        manageable: row.id != 0;
+                        menu-open: root.category-menu-id == row.id;
+                        menu-description: root.tr("ตัวเลือกหมวด ", "Category options for ") + row.name;
                         clicked => { root.category-changed(row.id); }
+                        open-options => {
+                            root.open-category-menu(row.id, row.name, 80px + category-list.y + index * 45px + category-list.content-y);
+                        }
                     }
                 }
 
@@ -346,7 +371,11 @@ export component Panel inherits Window {
                     drawing: Icons.plus; icon-size: 17px;
                     description: root.tr("เพิ่มหมวด", "Add category");
                     palette: root.palette; motion: root.animations; enabled: root.dialog == 0;
-                    clicked => { root.clear-dialog-error(); root.dialog = 2; }
+                    clicked => {
+                        root.clear-dialog-error();
+                        root.category-draft = { id: 0, name: "", manual: true, extensions: "", color-index: 0, glyph-index: 0 };
+                        root.dialog = 2;
+                    }
                 }
             }
 
@@ -529,6 +558,45 @@ export component Panel inherits Window {
                 }
             }
 
+            if root.category-menu-id >= 0 && root.dialog == 0 : Rectangle {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                TouchArea {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    clicked => { root.category-menu-id = -1; root.focus-search(); }
+                }
+                Rectangle {
+                    x: min(root.sidebar-width + 18px, max(8px, parent.width - self.width - 8px));
+                    y: clamp(root.category-menu-y, 8px, max(8px, parent.height - self.height - 8px));
+                    width: min(186px, max(1px, parent.width - 16px)); height: 86px;
+                    border-radius: 12px; background: root.palette.panel;
+                    border-width: 1px; border-color: root.palette.control;
+                    drop-shadow-color: root.palette.shadow; drop-shadow-blur: 16px; drop-shadow-offset-y: 4px;
+                    init => { edit-action.take-focus(); }
+                    edit-action := Action {
+                        x: 5px; y: 5px; width: parent.width - 10px; height: 36px;
+                        text: root.tr("แก้ไขหมวด", "Edit category"); drawing: Icons.edit; icon-size: 17px;
+                        quiet: true; palette: root.palette; motion: root.animations;
+                        clicked => {
+                            let id = root.category-menu-id;
+                            root.category-menu-id = -1;
+                            root.edit-category(id);
+                        }
+                    }
+                    Action {
+                        x: 5px; y: 45px; width: parent.width - 10px; height: 36px;
+                        text: root.tr("ลบหมวด", "Delete category"); drawing: Icons.trash; icon-size: 17px;
+                        quiet: true; palette: root.palette; motion: root.animations;
+                        clicked => {
+                            root.pending-delete-id = root.category-menu-id;
+                            root.pending-delete-name = root.category-menu-name;
+                            root.category-menu-id = -1;
+                            root.clear-dialog-error();
+                            root.dialog = 5;
+                        }
+                    }
+                }
+            }
+
             if root.dialog != 0 : Rectangle {
                 width: parent.width; height: parent.height;
                 border-radius: parent.border-radius;
@@ -569,7 +637,8 @@ export component Panel inherits Window {
                     palette: root.palette; motion: root.animations; english: root.english;
                     glyphs: root.category-glyphs;
                     error: root.dialog-error;
-                    submit(name, manual, extension, color, glyph) => { root.create-category(name, manual, extension, color, glyph); }
+                    initial: root.category-draft;
+                    submit(draft) => { root.save-category(draft); }
                     cancel => { root.close-dialog(); }
                     clear-error => { root.clear-dialog-error(); }
                 }
@@ -581,6 +650,38 @@ export component Panel inherits Window {
                     error: root.dialog-error;
                     apply(id, move) => { root.assign-category(id, move); }
                     cancel => { root.close-dialog(); }
+                }
+                if root.dialog == 5 : Rectangle {
+                    width: min(435px, max(1px, parent.width - 20px)); height: 204px;
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    background: root.palette.panel; border-radius: 20px;
+                    Text {
+                        x: 19px; y: 15px; width: parent.width - 38px; height: 36px;
+                        text: root.tr("ลบหมวด ", "Delete category ") + "“" + root.pending-delete-name + "”";
+                        color: root.palette.ink; font-size: 19px * Typography.scale; font-weight: 690;
+                        vertical-alignment: center; overflow: elide;
+                    }
+                    Text {
+                        x: 19px; y: 59px; width: parent.width - 38px; height: 56px;
+                        text: root.tr("ลบหมวดนี้และการจัดรายการในหมวดออกจาก Rust Space", "Remove this category and its memberships from Rust Space.");
+                        color: root.palette.muted; font-size: 14px * Typography.scale; wrap: word-wrap;
+                    }
+                    Text {
+                        x: 19px; y: 112px; width: parent.width - 38px; height: 30px;
+                        text: root.dialog-error; color: root.palette.error;
+                        font-size: 12px * Typography.scale; wrap: word-wrap;
+                    }
+                    Action {
+                        x: parent.width - 198px; y: 149px; width: 83px; height: 37px;
+                        text: root.tr("ยกเลิก", "Cancel"); palette: root.palette; motion: root.animations;
+                        clicked => { root.close-dialog(); }
+                    }
+                    Action {
+                        x: parent.width - 105px; y: 149px; width: 86px; height: 37px;
+                        text: root.tr("ลบหมวด", "Delete"); palette: root.palette; motion: root.animations;
+                        primary: true; background: #aa3854;
+                        clicked => { root.delete-category(root.pending-delete-id); }
+                    }
                 }
                 if root.dialog == 4 : Rectangle {
                     width: min(464px, max(1px, parent.width - 20px)); height: 257px;

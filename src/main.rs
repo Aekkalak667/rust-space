@@ -25,7 +25,7 @@ use slint::{
     PhysicalSize, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
 };
 
-use catalog::{ALL, Category, Entry, FIRST_CUSTOM, PALETTE, PDF, PICTURES};
+use catalog::{ALL, Category, Entry, ExtensionRule, FIRST_CUSTOM, PALETTE};
 use desktop::{Command, Event, ShellSender};
 use hotkey::Hotkey;
 use panel_model::{Move, Visibility, move_selection};
@@ -164,11 +164,11 @@ impl Application {
         self.panel
             .on_save_preferences(|draft| with_app(|app| app.change_preferences(draft)));
         self.panel
-            .on_create_category(|name, manual, extension, color, glyph| {
-                with_app(|app| {
-                    app.create_category(name.as_str(), manual, extension.as_str(), color, glyph)
-                });
-            });
+            .on_edit_category(|id| with_app(|app| app.edit_category(id)));
+        self.panel
+            .on_save_category(|draft| with_app(|app| app.save_category(draft)));
+        self.panel
+            .on_delete_category(|id| with_app(|app| app.delete_category(id)));
         self.panel.on_assign_category(|id, move_items| {
             with_app(|app| app.assign_category(id, move_items))
         });
@@ -694,63 +694,41 @@ impl Application {
         self.panel.set_load_failed(true);
     }
 
-    fn category_name(&self, id: i32, preferences: &Preferences) -> String {
-        match id {
-            ALL => if preferences.english {
+    fn sync_categories(&self) {
+        let session = self.session.borrow();
+        let preferences = self.preferences.borrow();
+        let [red, green, blue] = PALETTE[0];
+        let mut rows = vec![CategoryTile {
+            id: ALL,
+            name: if preferences.english {
                 "All"
             } else {
                 "ทั้งหมด"
             }
-            .to_owned(),
-            PDF => "PDF".to_owned(),
-            PICTURES => if preferences.english {
-                "Pictures"
-            } else {
-                "รูปภาพ"
-            }
-            .to_owned(),
-            _ => preferences
-                .categories
-                .iter()
-                .find(|category| category.id == id)
-                .map(|category| category.name.clone())
-                .unwrap_or_default(),
-        }
-    }
-
-    fn sync_categories(&self) {
-        let session = self.session.borrow();
-        let preferences = self.preferences.borrow();
-        let count = |id| {
-            session
-                .entries
-                .iter()
-                .filter(|entry| entry.file.matches_category(id, &preferences.categories))
-                .count() as i32
-        };
-        let row = |id, glyph: &str, color, manual| {
-            let [red, green, blue] = color;
-            CategoryTile {
-                id,
-                name: self.category_name(id, &preferences).into(),
-                glyph: glyph.into(),
-                indicator: Color::from_rgb_u8(red, green, blue),
-                count: count(id),
-                manual,
-            }
-        };
-        let mut rows = vec![
-            row(ALL, "▦", PALETTE[0], false),
-            row(PDF, "▤", PALETTE[2], false),
-            row(PICTURES, "◈", PALETTE[3], false),
-        ];
+            .into(),
+            glyph: GLYPHS[0].into(),
+            indicator: Color::from_rgb_u8(red, green, blue),
+            count: session.entries.len() as i32,
+            manual: false,
+        }];
         rows.extend(preferences.categories.iter().map(|category| {
-            row(
-                category.id,
-                GLYPHS.get(category.glyph).copied().unwrap_or(GLYPHS[0]),
-                PALETTE.get(category.color).copied().unwrap_or(PALETTE[0]),
-                category.is_manual(),
-            )
+            let [red, green, blue] = PALETTE.get(category.color).copied().unwrap_or(PALETTE[0]);
+            CategoryTile {
+                id: category.id,
+                name: category.name(preferences.english).into(),
+                glyph: GLYPHS
+                    .get(category.glyph)
+                    .copied()
+                    .unwrap_or(GLYPHS[0])
+                    .into(),
+                indicator: Color::from_rgb_u8(red, green, blue),
+                count: session
+                    .entries
+                    .iter()
+                    .filter(|entry| category.contains(&entry.file))
+                    .count() as i32,
+                manual: category.is_manual(),
+            }
         }));
         let active = rows
             .iter()
@@ -774,6 +752,16 @@ impl Application {
     }
 
     fn select_category(&self, id: i32) {
+        if id != ALL
+            && !self
+                .preferences
+                .borrow()
+                .categories
+                .iter()
+                .any(|category| category.id == id)
+        {
+            return;
+        }
         let mut session = self.session.borrow_mut();
         if session.category == id {
             return;
@@ -794,15 +782,17 @@ impl Application {
         let terms: Vec<_> = query.split_whitespace().collect();
         let mut session = self.session.borrow_mut();
         let preferences = self.preferences.borrow();
-        let category = session.category;
+        let all = session.category == ALL;
+        let category = preferences
+            .categories
+            .iter()
+            .find(|category| category.id == session.category);
         session.visible = session
             .entries
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                (entry
-                    .file
-                    .matches_category(category, &preferences.categories)
+                ((all || category.is_some_and(|category| category.contains(&entry.file)))
                     && entry.file.matches_terms(&terms))
                 .then_some(index)
             })
@@ -1013,8 +1003,29 @@ impl Application {
         }
     }
 
-    fn create_category(&self, name: &str, manual: bool, extension: &str, color: i32, glyph: i32) {
-        let name = name.trim();
+    fn edit_category(&self, id: i32) {
+        let preferences = self.preferences.borrow();
+        let Some(category) = preferences
+            .categories
+            .iter()
+            .find(|category| category.id == id)
+        else {
+            return;
+        };
+        self.panel.set_category_draft(CategoryDraft {
+            id,
+            name: category.name(preferences.english).into(),
+            manual: category.is_manual(),
+            extensions: category.extensions().into(),
+            color_index: category.color.min(PALETTE.len() - 1) as i32,
+            glyph_index: category.glyph.min(GLYPHS.len() - 1) as i32,
+        });
+        self.panel.set_dialog_error("".into());
+        self.panel.set_dialog(2);
+    }
+
+    fn save_category(&self, draft: CategoryDraft) {
+        let name = draft.name.trim();
         if name.is_empty() || name.chars().count() > 32 {
             self.panel.set_dialog_error(
                 self.local("ใส่ชื่อหมวด 1–32 ตัวอักษร", "Enter a name with 1–32 characters")
@@ -1022,27 +1033,30 @@ impl Application {
             );
             return;
         }
-        let rule = if manual {
+        let rule = if draft.manual {
             None
         } else {
-            let Some(extension) = catalog::rule_extension(extension) else {
+            let Some(rule) = ExtensionRule::parse(draft.extensions.as_str()) else {
                 self.panel.set_dialog_error(
-                    self.local("ใส่นามสกุลไฟล์ เช่น pdf", "Enter a file extension such as pdf")
-                        .into(),
+                    self.local(
+                        "ใส่นามสกุลไฟล์ เช่น pdf หรือ jpg, png",
+                        "Enter file extensions such as pdf or jpg, png",
+                    )
+                    .into(),
                 );
                 return;
             };
-            Some(extension)
+            Some(rule)
         };
-        let mut preferences = self.preferences.borrow_mut();
-        let identical = |other: &str| catalog::normalized(name) == catalog::normalized(other);
+        let mut preferences = self.preferences.borrow().clone();
+        let normalized_name = catalog::normalized(name);
+        let identical = |other: &str| normalized_name == catalog::normalized(other);
         if preferences
             .categories
             .iter()
-            .any(|category| identical(&category.name))
-            || ["ทั้งหมด", "All", "PDF", "รูปภาพ", "Pictures"]
-                .iter()
-                .any(|label| identical(label))
+            .filter(|category| category.id != draft.id)
+            .any(|category| identical(category.name(false)) || identical(category.name(true)))
+            || ["ทั้งหมด", "All"].iter().any(|label| identical(label))
         {
             self.panel.set_dialog_error(
                 if preferences.english {
@@ -1054,27 +1068,108 @@ impl Application {
             );
             return;
         }
-        let Some(id) = preferences
+        let color = draft.color_index.clamp(0, PALETTE.len() as i32 - 1) as usize;
+        let glyph = draft.glyph_index.clamp(0, GLYPHS.len() as i32 - 1) as usize;
+        let adding = draft.id == ALL;
+        let id = if adding {
+            let Some(id) = preferences
+                .categories
+                .iter()
+                .map(|category| category.id)
+                .max()
+                .unwrap_or(FIRST_CUSTOM - 1)
+                .max(FIRST_CUSTOM - 1)
+                .checked_add(1)
+            else {
+                return;
+            };
+            preferences
+                .categories
+                .push(Category::new(id, name.into(), color, glyph, rule));
+            id
+        } else {
+            let Some(category) = preferences
+                .categories
+                .iter_mut()
+                .find(|category| category.id == draft.id)
+            else {
+                return;
+            };
+            if category.name(preferences.english) != name {
+                category.name = name.into();
+            }
+            category.color = color;
+            category.glyph = glyph;
+            category.change_rule(rule, &self.session.borrow().entries);
+            draft.id
+        };
+        if !self.persist_category_changes(preferences) {
+            return;
+        }
+        self.panel.invoke_close_dialog();
+        if adding {
+            self.select_category(id);
+        } else {
+            self.refresh_category_change(id, false);
+        }
+    }
+
+    fn delete_category(&self, id: i32) {
+        if id <= ALL {
+            return;
+        }
+        let mut preferences = self.preferences.borrow().clone();
+        let Some(position) = preferences
             .categories
             .iter()
-            .map(|category| category.id)
-            .max()
-            .unwrap_or(FIRST_CUSTOM - 1)
-            .checked_add(1)
+            .position(|category| category.id == id)
         else {
             return;
         };
-        preferences.categories.push(Category::new(
-            id,
-            name.into(),
-            color.max(0) as usize,
-            glyph.max(0) as usize,
-            rule,
-        ));
-        drop(preferences);
-        self.save_preferences();
-        self.panel.invoke_close_dialog();
-        self.select_category(id);
+        preferences.categories.remove(position);
+        if self.persist_category_changes(preferences) {
+            self.panel.invoke_close_dialog();
+            self.refresh_category_change(id, true);
+        }
+    }
+
+    fn persist_category_changes(&self, preferences: Preferences) -> bool {
+        if let Some(path) = &self.preferences_path
+            && let Err(error) = preferences.save(path)
+        {
+            eprintln!("Rust Space categories: {error}");
+            self.panel.set_dialog_error(
+                self.local(
+                    "บันทึกการเปลี่ยนหมวดไม่สำเร็จ",
+                    "Could not save category changes.",
+                )
+                .into(),
+            );
+            return false;
+        }
+        self.preferences.replace(preferences);
+        true
+    }
+
+    fn refresh_category_change(&self, id: i32, deleted: bool) {
+        let affected = {
+            let mut session = self.session.borrow_mut();
+            let affected = session.category == id || session.import_target == Some(id);
+            if affected {
+                if deleted && session.category == id {
+                    session.category = ALL;
+                }
+                session.selection.clear();
+                session.select_mode = false;
+                session.import_target = None;
+            }
+            affected
+        };
+        self.sync_categories();
+        if affected {
+            self.sync_selection();
+            self.filter(true);
+        }
     }
 
     fn assign_category(&self, destination: i32, move_items: bool) {
