@@ -1,0 +1,43 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Rust Space" Manufacturer="Rust Space" Version="$(var.ProductVersion)"
+           UpgradeCode="2dc2d4e5-d2d9-4dc4-9d51-3019b3e893c9" Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Rust Space is already installed."
+                  Schedule="afterInstallInitialize" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="RustSpaceIcon" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="RustSpaceIcon" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="RustSpace">
+          <Component Id="RustSpaceFiles" Guid="ed16238c-b8f8-4dfa-bab9-c06e2859af90">
+            <File Id="RustSpaceExecutable" Source="$(var.AppExe)" />
+            <File Id="AnuphanLicense" Source="$(var.FontLicense)" />
+            <File Id="SlintLicense" Source="$(var.SlintLicense)" />
+            <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+            <RemoveFolder Id="RemoveEmptyProgramsFolder" Directory="UserProgramsFolder" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\Rust Space\Installer" Name="Files"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="RustSpaceMenuFolder" Name="Rust Space">
+        <Component Id="RustSpaceStartMenu" Guid="0b1a2441-7a0a-4299-9ec2-5e6579e24ffa">
+          <Shortcut Id="RustSpaceShortcut" Name="Rust Space" Target="[INSTALLFOLDER]rust-space.exe"
+                    WorkingDirectory="INSTALLFOLDER" Icon="RustSpaceIcon" />
+          <RemoveFolder Id="RemoveRustSpaceMenuFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\Rust Space\Installer" Name="Shortcut"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="RustSpace" Title="Rust Space">
+      <ComponentRef Id="RustSpaceFiles" />
+      <ComponentRef Id="RustSpaceStartMenu" />
+    </Feature>
+  </Package>
+</Wix>

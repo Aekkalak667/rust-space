@@ -1,0 +1,199 @@
+use std::{collections::BTreeSet, path::Path};
+
+use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::DesktopTile;
+
+pub(crate) const ALL: i32 = 0;
+pub(crate) const PDF: i32 = 1;
+pub(crate) const PICTURES: i32 = 2;
+pub(crate) const FIRST_CUSTOM: i32 = 3;
+
+pub(crate) const PALETTE: [[u8; 3]; 8] = [
+    [176, 153, 245],
+    [144, 214, 184],
+    [255, 179, 142],
+    [157, 199, 255],
+    [240, 170, 207],
+    [249, 211, 128],
+    [190, 200, 217],
+    [182, 213, 141],
+];
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Category {
+    pub(crate) id: i32,
+    pub(crate) name: String,
+    pub(crate) color: usize,
+    pub(crate) glyph: usize,
+    rule: Option<String>,
+    members: BTreeSet<String>,
+}
+
+impl Category {
+    pub(crate) fn new(
+        id: i32,
+        name: String,
+        color: usize,
+        glyph: usize,
+        rule: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            color,
+            glyph,
+            rule,
+            members: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn is_manual(&self) -> bool {
+        self.rule.is_none()
+    }
+
+    pub(crate) fn contains(&self, file: &FileMeta) -> bool {
+        if let Some(extension) = &self.rule {
+            file.extension == *extension
+        } else {
+            file.identity
+                .as_ref()
+                .is_some_and(|key| self.members.contains(key))
+        }
+    }
+
+    pub(crate) fn add(&mut self, key: &str) -> bool {
+        self.is_manual() && self.members.insert(key.to_owned())
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> bool {
+        self.is_manual() && self.members.remove(key)
+    }
+}
+
+pub(crate) fn normalized(text: &str) -> String {
+    text.to_lowercase().nfc().collect()
+}
+
+pub(crate) fn rule_extension(text: &str) -> Option<String> {
+    let extension = text.trim().trim_start_matches('.');
+    (1..=24)
+        .contains(&extension.len())
+        .then_some(extension)
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .map(str::to_ascii_lowercase)
+}
+
+pub(crate) struct FileMeta {
+    pub(crate) name: String,
+    pub(crate) identity: Option<String>,
+    extension: String,
+    searchable: String,
+}
+
+impl FileMeta {
+    pub(crate) fn new(
+        name: String,
+        identity: Option<String>,
+        path: Option<&str>,
+        folder: bool,
+    ) -> Self {
+        let extension = path
+            .filter(|_| !folder)
+            .and_then(|path| Path::new(path).extension())
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let searchable = normalized(&name);
+        Self {
+            name,
+            identity,
+            extension,
+            searchable,
+        }
+    }
+
+    pub(crate) fn matches_category(&self, id: i32, custom: &[Category]) -> bool {
+        match id {
+            ALL => true,
+            PDF => self.extension == "pdf",
+            PICTURES => matches!(
+                self.extension.as_str(),
+                "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "webp"
+                    | "gif"
+                    | "bmp"
+                    | "tif"
+                    | "tiff"
+                    | "heic"
+                    | "avif"
+                    | "svg"
+            ),
+            _ => custom
+                .iter()
+                .find(|category| category.id == id)
+                .is_some_and(|category| category.contains(self)),
+        }
+    }
+
+    pub(crate) fn matches_terms(&self, terms: &[&str]) -> bool {
+        terms.iter().all(|term| self.searchable.contains(term))
+    }
+}
+
+pub(crate) struct Entry {
+    pub(crate) file: FileMeta,
+    pub(crate) tile: DesktopTile,
+    pub(crate) icon_requested: bool,
+    pub(crate) original_icon: slint::Image,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_extensions_and_folder_names_are_classified_by_shell_metadata() {
+        let pdf = FileMeta::new(
+            "เอกสาร".into(),
+            None,
+            Some("C:\\Desktop\\เอกสาร.PDF"),
+            false,
+        );
+        let folder = FileMeta::new(
+            "archive.pdf".into(),
+            None,
+            Some("C:\\Desktop\\archive.pdf"),
+            true,
+        );
+        assert!(pdf.matches_category(PDF, &[]));
+        assert!(!folder.matches_category(PDF, &[]));
+        assert!(pdf.matches_terms(&["เอกสาร"]));
+    }
+
+    #[test]
+    fn duplicate_display_names_do_not_share_membership() {
+        let first = FileMeta::new("Report".into(), Some("personal".into()), None, false);
+        let second = FileMeta::new("Report".into(), Some("public".into()), None, false);
+        let mut work = Category::new(3, "Work".into(), 0, 0, None);
+        assert!(work.add("personal"));
+        assert!(work.contains(&first));
+        assert!(!work.contains(&second));
+    }
+
+    #[test]
+    fn search_uses_prepared_unicode_names_and_every_term() {
+        let file = FileMeta::new("เอกสาร Cafe\u{301}.PDF".into(), None, None, false);
+        let query = normalized("  CAFÉ เอกสาร ");
+        assert!(file.matches_terms(&query.split_whitespace().collect::<Vec<_>>()));
+        assert!(!file.matches_terms(&["café", "other"]));
+    }
+    #[test]
+    fn rules_accept_dot_and_uppercase_and_reject_non_extensions() {
+        assert_eq!(rule_extension(" .PDF "), Some("pdf".into()));
+        assert_eq!(rule_extension("*.pdf"), None);
+    }
+}

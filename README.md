@@ -1,25 +1,54 @@
-# Rust Space
+# Rust Space for Windows
 
-โปรแกรมเปิดไฟล์ โฟลเดอร์ ช็อตคัต และไอคอนระบบจาก Desktop บน Windows ใช้ Rust, Slint และ Windows Shell
+Rust Space เปิดไฟล์ โฟลเดอร์ ช็อตคัต และไอคอนระบบจาก Desktop ด้วย Windows Shell หน้าต่างใช้ Rust และ Slint
 
-repo นี้เริ่มจากฐาน Desktop Panel ที่ทำงานแบบ native ส่วนหน้าตาและฟีเจอร์ที่ออกแบบไว้จะพอร์ตตามแผนรุ่น Windows ชื่อไฟล์ที่ build ได้ในฐานนี้คือ desktop-panel.exe
+## เริ่มใช้งาน
 
-## สร้างและทดสอบจากซอร์ส
+ติดตั้งจากโฟลเดอร์ที่เก็บ `RustSpace-x64.msi` ด้วยคำสั่งเดียวกันใน PowerShell และ CMD
 
-ต้องมี Rust 1.95 ขึ้นไปและ Visual Studio Build Tools ที่มี C++ Desktop Development สำหรับ MSVC
-
-~~~powershell
-cargo test --locked
-cargo build --release --locked
-.\target\release\desktop-panel.exe
+~~~text
+msiexec.exe /i "RustSpace-x64.msi" /qn /norestart
 ~~~
 
-ฐานปัจจุบันใช้ Ctrl+Alt+Space หรือไอคอนในพื้นที่แจ้งเตือนเพื่อเปิดและซ่อนแผง ช่องค้นหากรองตามชื่อ กด Enter จากรายการที่เลือกเพื่อเปิดผ่าน Windows Shell และกด Esc เพื่อซ่อน
+แพ็กเกจติดตั้งให้บัญชี Windows ปัจจุบันไว้ที่ `%LOCALAPPDATA%\Programs\RustSpace` และเพิ่มทางลัด Rust Space ใน Start Menu หากต้องการถอนติดตั้ง ใช้คำสั่ง `msiexec.exe /x "RustSpace-x64.msi" /qn /norestart`
 
-## รุ่นติดตั้ง Windows
+หาก build จากซอร์ส ให้ใช้ Rust 1.95 ขึ้นไป และ Visual Studio Build Tools ที่มี Desktop development with C++ สำหรับ MSVC
 
-[แบบออกแบบและเกณฑ์ประสิทธิภาพ](docs/superpowers/specs/2026-12-10-rust-space-windows-design.md) · [แผนพัฒนาและคำสั่ง PowerShell / CMD](docs/superpowers/plans/2026-12-10-rust-space-windows.md)
+~~~powershell
+cargo build --release --locked
+.\target\release\rust-space.exe
+~~~
 
-MSI และ WinGet อยู่ในแผนเผยแพร่ รุ่นใน repo นี้เรียกได้จากไฟล์ที่ build ด้วย Cargo
+ใช้ Ctrl+Alt+Space หรือไอคอนในพื้นที่แจ้งเตือนเพื่อเปิดและซ่อนแผง กดลูกศรและ Enter เพื่อเปิดรายการ หรือกด Esc เพื่อย้อนออกจากกล่อง เลิกเลือกหลายรายการ หรือซ่อนแผง
 
-ฟอนต์ Anuphan ใช้ [SIL Open Font License](ui/fonts/OFL-Anuphan.txt)
+- หน้าหลักใช้ธีมกราไฟต์ พร้อมแถบหมวดแบบยุบได้ แถบเลื่อนสีตามธีม และผลค้นหาที่อ่านจาก Desktop จริง
+- สร้างหมวดจัดเองหรือเลือกตามนามสกุลไฟล์ได้ เลือกหลายรายการเพื่อเพิ่มหรือย้ายเข้าหมวด และใช้ **เพิ่มรายการ** จากหมวดที่จัดเองเพื่อเลือกจาก Desktop การจัดหมวดเก็บเฉพาะสมาชิกของหมวด
+- ปุ่มเฟืองเปิดหน้าตั้งค่าภาษาไทยและอังกฤษ ธีม ฟอนต์ ขนาดแผง และโมชั่น เลือกคีย์ลัดที่แนะนำหรือพิมพ์คีย์ใหม่ที่หน้าการใช้งาน
+- เลือกภาพที่มากับแอปหรือนำเข้าภาพ JPEG, PNG และ WebP จากเครื่อง วอลเปเปอร์ที่เลือกใช้กับแผงเมื่อบันทึก และกดตั้งเป็นพื้นหลัง Windows แยกได้ ค่าที่บันทึกและรูปที่นำเข้าอยู่ใน `%LOCALAPPDATA%\RustSpace`
+- คลิกขวาที่รายการเพื่อเทียบไอคอนต้นฉบับกับตัวอย่างลดพื้นขาว แล้วบันทึกเฉพาะรายการนั้น
+- ใช้ rust-space.exe --background เพื่อเริ่มที่ tray แล้วเปิดเมื่อจำเป็น
+
+## ตรวจจากซอร์ส
+
+~~~powershell
+cargo test --release --locked
+cargo test --release --locked -- --ignored
+~~~
+
+ชุด ignored ใช้ทดสอบการอ่านรายการ Explorer และข้อมูลวอลเปเปอร์จาก Windows session ที่กำลังใช้งาน
+
+## สร้าง MSI
+
+ใช้ PowerShell บนเครื่อง build ที่มี .NET 6 Runtime และ Rust target `x86_64-pc-windows-msvc`
+
+~~~powershell
+.\installer\build.ps1
+~~~
+
+ไฟล์ MSI และค่า SHA-256 อยู่ใน `target\installer`
+
+## แผนรุ่นติดตั้ง
+
+[แบบออกแบบและเกณฑ์ประสิทธิภาพ](docs/superpowers/specs/2026-12-10-rust-space-windows-design.md) · [ความคืบหน้ารุ่น Windows และคำสั่งติดตั้งเป้าหมาย](docs/superpowers/plans/2026-12-10-rust-space-windows.md)
+
+ฟอนต์ Anuphan แจกภายใต้ [SIL Open Font License](ui/fonts/OFL-Anuphan.txt)

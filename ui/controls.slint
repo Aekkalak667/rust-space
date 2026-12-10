@@ -1,0 +1,183 @@
+export struct Palette {
+    panel: color,
+    sidebar: color,
+    control: color,
+    hover: color,
+    ink: color,
+    muted: color,
+    accent: color,
+    selection: color,
+    primary: color,
+    shadow: color,
+    error: color,
+}
+
+export component Action inherits Rectangle {
+    in property <Palette> palette;
+    in property <string> text;
+    in property <string> description: text;
+    in property <bool> enabled: true;
+    in property <bool> active;
+    in property <bool> primary;
+    in property <bool> quiet;
+    in property <bool> motion: true;
+    in property <int> label-size: 14;
+    callback clicked();
+
+    border-radius: 9px;
+    border-width: keyboard.has-focus ? 1px : 0px;
+    border-color: palette.accent;
+    background: primary ? palette.primary
+        : active ? palette.selection
+        : hit.has-hover || hit.pressed ? palette.hover
+        : quiet ? transparent : palette.control;
+    opacity: enabled ? 1 : 0.52;
+    accessible-role: button;
+    accessible-label: description;
+    accessible-action-default => { if (enabled) { clicked(); } }
+    animate background { duration: motion ? 125ms : 0ms; easing: ease-out; }
+
+    keyboard := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        Text {
+            width: parent.width - 10px;
+            x: 5px;
+            height: parent.height;
+            text: root.text;
+            color: root.primary ? #ffffff : root.active ? root.palette.accent : root.palette.ink;
+            font-size: root.label-size * 1px;
+            font-weight: 620;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        hit := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+export component ScrollThumb inherits Rectangle {
+    in property <Palette> palette;
+    in property <length> content-height;
+    in property <length> visible-height;
+    in-out property <length> content-y;
+    private property <length> range: max(0px, content-height - visible-height);
+    private property <length> travel: self.height - grip.height;
+
+    visible: range > 0px;
+    width: 10px;
+    Rectangle {
+        y: root.range > 0px ? -root.content-y / root.range * root.travel : 0px;
+        x: 2px;
+        width: 6px;
+        height: min(parent.height, max(23px, parent.height * root.visible-height / max(1px, root.content-height)));
+        border-radius: 3px;
+        background: root.palette.accent.transparentize(hit.has-hover || hit.pressed ? 0.23 : 0.50);
+    }
+    grip := Rectangle {
+        width: 0px;
+        height: min(parent.height, max(23px, parent.height * root.visible-height / max(1px, root.content-height)));
+    }
+    hit := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        function position() {
+            if (root.travel > 0px) {
+                root.content-y = -root.range * clamp((self.mouse-y - grip.height / 2) / root.travel, 0, 1);
+            }
+        }
+        moved => { if (self.pressed) { self.position(); } }
+        clicked => { self.position(); }
+    }
+}
+
+export component CategoryRow inherits Rectangle {
+    in property <Palette> palette;
+    in property <string> name;
+    in property <string> symbol;
+    in property <color> indicator;
+    in property <int> count;
+    in property <bool> compact;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    in property <bool> motion: true;
+    callback clicked();
+
+    border-radius: 9px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: palette.accent;
+    background: active ? palette.selection : pointer.has-hover ? palette.hover : transparent;
+    accessible-role: button;
+    accessible-label: name;
+    accessible-action-default => { if (enabled) { clicked(); } }
+    animate background { duration: motion ? 130ms : 0ms; easing: ease-out; }
+
+    keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            x: root.compact ? (parent.width - self.width) / 2 : 9px;
+            y: (parent.height - self.height) / 2;
+            width: 20px;
+            height: 20px;
+            border-radius: 5px;
+            background: root.indicator;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                color: #231a33;
+                text: root.symbol;
+                font-size: 14px;
+                font-weight: 650;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if !root.compact : Text {
+            x: 38px;
+            width: max(1px, parent.width - 71px);
+            height: parent.height;
+            text: root.name;
+            color: root.active ? root.palette.accent : root.palette.ink;
+            font-size: 14px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if !root.compact : Text {
+            x: parent.width - 36px;
+            width: 27px;
+            height: parent.height;
+            text: root.count;
+            color: root.palette.muted;
+            font-size: 12px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        pointer := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.clicked(); }
+        }
+    }
+}

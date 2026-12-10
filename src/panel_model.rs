@@ -1,5 +1,3 @@
-use unicode_normalization::UnicodeNormalization;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Rect {
     pub(crate) x: i32,
@@ -8,21 +6,15 @@ pub(crate) struct Rect {
     pub(crate) height: i32,
 }
 
-pub(crate) fn panel_bounds(work_area: Rect) -> Rect {
-    let width = (work_area.width * 85 / 100).max(1);
-    let height = (work_area.height * 66 / 100).max(1);
+pub(crate) fn panel_bounds(work_area: Rect, proportions: (i32, i32)) -> Rect {
+    let width = (work_area.width * proportions.0 / 100).max(1);
+    let height = (work_area.height * proportions.1 / 100).max(1);
     Rect {
         x: work_area.x + (work_area.width - width) / 2,
         y: work_area.y + (work_area.height - height) / 2,
         width,
         height,
     }
-}
-
-pub(crate) fn matches_query(name: &str, query: &str) -> bool {
-    let name: String = name.to_lowercase().nfc().collect();
-    let query: String = query.to_lowercase().nfc().collect();
-    query.split_whitespace().all(|term| name.contains(term))
 }
 
 pub(crate) enum Move {
@@ -96,12 +88,15 @@ mod tests {
     #[test]
     fn centers_inside_a_monitor_left_of_the_primary() {
         assert_eq!(
-            panel_bounds(Rect {
-                x: -1920,
-                y: 20,
-                width: 1920,
-                height: 1040
-            }),
+            panel_bounds(
+                Rect {
+                    x: -1920,
+                    y: 20,
+                    width: 1920,
+                    height: 1040,
+                },
+                (85, 66),
+            ),
             Rect {
                 x: -1776,
                 y: 197,
@@ -109,18 +104,6 @@ mod tests {
                 height: 686
             },
         );
-    }
-
-    #[test]
-    fn search_ignores_case_whitespace_and_accepts_thai() {
-        assert!(matches_query("เอกสาร Project.PDF", " PROJECT เอกสาร "));
-        assert!(matches_query("เอกสาร", " "));
-        assert!(!matches_query("เอกสาร Project.PDF", "project money"));
-    }
-
-    #[test]
-    fn search_matches_equivalent_accented_names() {
-        assert!(matches_query("Cafe\u{301}.txt", "CAFÉ"));
     }
 
     #[test]

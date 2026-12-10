@@ -1,0 +1,325 @@
+import { Action, Palette, ScrollThumb } from "./controls.slint";
+
+export struct ImportedWallpaper {
+    id: int,
+    label: string,
+}
+
+export component SettingsSheet inherits Rectangle {
+    in property <Palette> palette;
+    in property <bool> animations: true;
+    in-out property <bool> english;
+    in-out property <int> theme;
+    in-out property <int> panel-size;
+    in-out property <bool> motion;
+    in-out property <string> shortcut;
+    in-out property <int> font-choice;
+    in-out property <int> artwork;
+    in property <bool> wallpaper-busy;
+    in property <[ImportedWallpaper]> imported-wallpapers;
+    in property <image> imported-preview;
+    in property <string> error;
+    callback preview-theme(int);
+    callback save();
+    callback cancel();
+    callback clear-error();
+    callback apply-windows-wallpaper(int);
+    callback import-wallpaper();
+    callback preview-imported-wallpaper(int);
+
+    private property <int> section: 1;
+    private property <length> gallery-height: 372px + imported-wallpapers.length * 38px + (artwork >= 6 ? 126px : 0px);
+    pure function tr(th: string, en: string) -> string { return english ? en : th; }
+    changed section => { content.content-y = 0px; }
+
+    background: palette.panel;
+    border-radius: 20px;
+
+
+    Text {
+        x: 22px; y: 16px;
+        width: parent.width - 80px; height: 28px;
+        text: root.tr("ตั้งค่า", "Settings");
+        color: root.palette.ink;
+        font-size: 22px; font-weight: 720;
+        vertical-alignment: center;
+    }
+    Text {
+        x: 23px; y: 47px;
+        width: parent.width - 80px; height: 16px;
+        text: "Rust Space"; color: root.palette.muted; font-size: 12px;
+    }
+    Action {
+        x: parent.width - 57px; y: 17px;
+        width: 36px; height: 35px;
+        palette: root.palette; motion: root.animations;
+        text: "×"; description: root.tr("ปิดหน้าตั้งค่า", "Close settings"); label-size: 20;
+        clicked => { root.cancel(); }
+    }
+    Rectangle {
+        x: 15px; y: 76px; width: min(147px, max(93px, parent.width / 4)); height: parent.height - 138px;
+        background: root.palette.sidebar;
+        border-radius: 13px;
+        for title[index] in [
+            tr("ทั่วไป", "General"), tr("รูปลักษณ์", "Appearance"),
+            tr("หน้าต่าง", "Window"), tr("การใช้งาน", "Behavior"), tr("วอลเปเปอร์", "Wallpaper")
+        ] : Action {
+            x: 7px; y: 8px + index * 42px; width: parent.width - 14px; height: 38px;
+            text: title; quiet: true; active: root.section == index;
+            palette: root.palette; motion: root.animations;
+            clicked => { root.section = index; }
+        }
+    }
+
+    content := Flickable {
+        x: min(147px, max(93px, parent.width / 4)) + 31px;
+        y: 76px;
+        width: max(1px, parent.width - self.x - 27px);
+        height: max(1px, parent.height - self.y - 62px);
+        content-width: self.width;
+        content-height: max(self.height, [146px, 259px, 166px, 250px, root.gallery-height][root.section]);
+        interactive: true;
+
+        Text {
+            y: 2px; width: parent.width; height: 33px;
+            text: [root.tr("ทั่วไป", "General"),root.tr("รูปลักษณ์", "Appearance"),root.tr("หน้าต่าง", "Window"),root.tr("การใช้งาน", "Behavior"),root.tr("วอลเปเปอร์", "Wallpaper")][root.section];
+            color: root.palette.ink; font-size: 22px; font-weight: 690;
+            vertical-alignment: center;
+        }
+
+        if root.section == 0 : Rectangle {
+            y: 45px; width: parent.width; height: 97px;
+            border-radius: 12px; background: root.palette.sidebar;
+            Text { x: 11px; y: 9px; text: root.tr("ภาษาของโปรแกรม", "Interface language"); color: root.palette.ink; font-size: 15px; }
+            for title[index] in ["ไทย", "English"] : Action {
+                x: 10px + index * (parent.width - 18px) / 2; y: 44px;
+                width: (parent.width - 27px) / 2; height: 38px;
+                text: title; palette: root.palette; motion: root.animations;
+                active: (index == 1) == root.english;
+                clicked => { root.english = index == 1; }
+            }
+        }
+
+        if root.section == 1 : Rectangle {
+            y: 43px; width: parent.width; height: 138px;
+            Text {
+                text: root.tr("ธีม", "Theme"); color: root.palette.muted;
+                font-size: 14px; font-weight: 620;
+            }
+            for title[index] in [
+                root.tr("กราไฟต์", "Graphite"), root.tr("กระจกฝ้า", "Frosted glass"), root.tr("ครีมอุ่น", "Warm ivory")
+            ] : Rectangle {
+                x: index * (parent.width + 6px) / 3; y: 28px;
+                width: (parent.width - 12px) / 3; height: 105px;
+                border-radius: 10px;
+                background: root.theme == index ? root.palette.selection : root.palette.sidebar;
+                Rectangle {
+                    x: 6px; y: 6px; width: max(1px, parent.width - 12px); height: 45px;
+                    border-radius: 6px; clip: true;
+                    background: [#252737, #394366, #f3e8dd][index];
+                    Rectangle {
+                        x: 5px; y: 5px; width: max(1px, parent.width - 10px); height: 6px;
+                        border-radius: 2px; background: [#4c4d62, #7785a1, #ded2cc][index];
+                    }
+                    Rectangle {
+                        x: 5px; y: 15px; width: max(4px, parent.width / 4); height: 25px;
+                        border-radius: 3px; background: [#4c4d62, #7785a1, #ded2cc][index];
+                    }
+                    for dot in 3 : Rectangle {
+                        x: parent.width / 3 + dot * parent.width / 6;
+                        y: 22px; width: max(3px, parent.width / 9); height: 10px;
+                        border-radius: 2px; background: [#b8a7f3, #adcfff, #aa86d1][index];
+                    }
+                }
+                Action {
+                    x: 3px; y: 58px; width: max(1px, parent.width - 6px); height: 39px;
+                    text: title; quiet: true; active: root.theme == index;
+                    palette: root.palette; motion: root.animations;
+                    clicked => { root.theme = index; root.preview-theme(index); }
+                }
+            }
+        }
+
+        if root.section == 2 : Rectangle {
+            y: 45px; width: parent.width; height: 115px;
+            border-radius: 12px; background: root.palette.sidebar;
+            Text {
+                x: 12px; y: 10px;
+                text: root.tr("ขนาดแผง", "Panel size"); color: root.palette.ink; font-size: 15px;
+            }
+            for title[index] in [
+                root.tr("กะทัดรัด", "Compact"), root.tr("มาตรฐาน", "Standard"), root.tr("กว้าง", "Wide")
+            ] : Action {
+                x: 9px + index * (parent.width - 13px) / 3; y: 47px;
+                width: (parent.width - 24px) / 3; height: 39px;
+                active: root.panel-size == index;
+                text: title; palette: root.palette; motion: root.animations;
+                clicked => { root.panel-size = index; }
+            }
+        }
+
+        if root.section == 1 : Rectangle {
+            y: 187px; width: parent.width; height: 66px;
+            Text {
+                text: root.tr("ฟอนต์", "Font"); color: root.palette.muted;
+                font-size: 14px; font-weight: 620;
+            }
+            for family[index] in ["Anuphan", "Leelawadee UI", "Tahoma"] : Action {
+                x: index * (parent.width + 6px) / 3; y: 27px;
+                width: (parent.width - 12px) / 3; height: 36px;
+                text: family; palette: root.palette; motion: root.animations;
+                active: root.font-choice == index;
+                clicked => { root.font-choice = index; }
+            }
+        }
+
+        if root.section == 3 : Rectangle {
+            y: 45px; width: parent.width; height: 88px;
+            border-radius: 12px; background: root.palette.sidebar;
+            Text { x: 12px; y: 9px; text: root.tr("โมชั่น", "Motion"); color: root.palette.ink; font-size: 15px; }
+            for title[index] in [root.tr("ตามระบบ", "Follow Windows"), root.tr("ปิด", "Off")] : Action {
+                x: 10px + index * (parent.width - 18px) / 2; y: 39px;
+                width: (parent.width - 27px) / 2; height: 37px;
+                active: root.motion == (index == 0);
+                text: title; palette: root.palette; motion: root.animations;
+                clicked => { root.motion = index == 0; }
+            }
+        }
+
+        if root.section == 4 : gallery := Rectangle {
+            y: 42px; width: parent.width; height: root.gallery-height - 42px;
+            private property <length> action-width: (self.width - 12px) / 3;
+            private property <[image]> thumbnails: [
+                @image-url("assets/wallpapers/violet-station-thumb.jpg"),
+                @image-url("assets/wallpapers/morning-terraces-thumb.jpg"),
+                @image-url("assets/wallpapers/alpine-mist-thumb.jpg"),
+                @image-url("assets/wallpapers/silent-orbit-thumb.jpg"),
+                @image-url("assets/wallpapers/paper-dunes-thumb.jpg"),
+                @image-url("assets/wallpapers/indigo-glass-thumb.jpg")
+            ];
+            for title[index] in [
+                root.tr("สถานีม่วงยามค่ำ", "Violet Station"),
+                root.tr("เมืองชายฝั่งยามเช้า", "Morning Terraces"),
+                root.tr("หมอกเหนือทะเลสาบ", "Alpine Mist"),
+                root.tr("วงโคจรเงียบ", "Silent Orbit"),
+                root.tr("เนินกระดาษ", "Paper Dunes"),
+                root.tr("ริบบิ้นกระจกคราม", "Indigo Glass")
+            ] : Rectangle {
+                width: (parent.width - 14px) / 3; height: 112px;
+                x: (index - floor(index / 3) * 3) * (parent.width + 7px) / 3;
+                y: floor(index / 3) * 121px;
+                border-radius: 10px;
+                background: root.artwork == index ? root.palette.selection : root.palette.sidebar;
+                Rectangle {
+                    x: 4px; y: 4px; width: parent.width - 8px; height: 73px;
+                    border-radius: 7px; clip: true;
+                    Image {
+                        source: gallery.thumbnails[index];
+                        width: parent.width; height: parent.height; image-fit: cover;
+                        accessible-role: none;
+                    }
+                }
+                Action {
+                    x: 2px; width: parent.width - 4px; y: 79px; height: 31px;
+                    text: title; label-size: 12; quiet: true; active: root.artwork == index;
+                    palette: root.palette; motion: root.animations;
+                    clicked => { root.artwork = index; root.clear-error(); }
+                }
+            }
+            Action {
+                y: 253px; width: gallery.action-width; height: 33px;
+                text: root.tr("ใช้พื้นหลังธีม", "Use theme");
+                palette: root.palette; motion: root.animations; active: root.artwork < 0;
+                clicked => { root.artwork = -1; root.clear-error(); }
+            }
+            Action {
+                x: gallery.action-width + 6px;
+                y: 253px; width: gallery.action-width; height: 33px;
+                text: root.tr("ตั้งบน Windows", "Set on Windows");
+                palette: root.palette; motion: root.animations;
+                enabled: root.artwork >= 0 && !root.wallpaper-busy;
+                clicked => { root.apply-windows-wallpaper(root.artwork); }
+            }
+            Action {
+                x: (gallery.action-width + 6px) * 2;
+                y: 253px; width: gallery.action-width; height: 33px;
+                text: root.tr("นำเข้าภาพ", "Import image");
+                palette: root.palette; motion: root.animations;
+                enabled: !root.wallpaper-busy;
+                clicked => { root.clear-error(); root.import-wallpaper(); }
+            }
+            if root.imported-wallpapers.length > 0 || root.wallpaper-busy : Text {
+                y: 302px; width: parent.width; height: 22px;
+                text: root.wallpaper-busy ? root.tr("กำลังประมวลผลภาพ…", "Processing image…") : root.tr("ภาพที่นำเข้า", "Imported images");
+                color: root.palette.muted; vertical-alignment: center; font-size: 14px;
+            }
+            for entry[index] in root.imported-wallpapers : Action {
+                y: 331px + index * 38px; width: parent.width; height: 33px;
+                text: entry.label; palette: root.palette; motion: root.animations;
+                active: root.artwork == entry.id;
+                clicked => {
+                    root.artwork = entry.id;
+                    root.clear-error();
+                    root.preview-imported-wallpaper(entry.id);
+                }
+            }
+            if root.artwork >= 6 : Rectangle {
+                y: 331px + root.imported-wallpapers.length * 38px;
+                width: parent.width; height: 115px; border-radius: 8px; clip: true;
+                Image {
+                    source: root.imported-preview;
+                    width: parent.width; height: parent.height; image-fit: cover;
+                    accessible-role: none;
+                }
+            }
+        }
+
+        if root.section == 3 : Rectangle {
+            y: 144px; width: parent.width; height: 101px;
+            Text {
+                text: root.tr("คีย์ลัดเปิดและซ่อน", "Show and hide shortcut");
+                color: root.palette.ink; font-size: 15px;
+            }
+            Rectangle {
+                y: 26px; width: parent.width; height: 33px;
+                background: root.palette.sidebar; border-radius: 8px;
+                TextInput {
+                    x: 10px; width: parent.width - 20px; height: parent.height;
+                    single-line: true; vertical-alignment: center; color: root.palette.ink; font-size: 14px;
+                    text <=> root.shortcut;
+                    accessible-label: root.tr("คีย์ลัดเปิดและซ่อน", "Show and hide shortcut");
+                    edited => { root.clear-error(); }
+                }
+            }
+            for value[index] in ["Ctrl+Alt+Space", "Ctrl+Shift+Space", "Alt+F9"] : Action {
+                x: index * (parent.width + 6px) / 3; y: 65px;
+                width: (parent.width - 12px) / 3; height: 32px;
+                palette: root.palette; motion: root.animations; text: value; label-size: 12;
+                active: root.shortcut == value;
+                clicked => { root.shortcut = value; root.clear-error(); }
+            }
+        }
+    }
+
+    ScrollThumb {
+        x: parent.width - 18px; y: content.y; height: content.height;
+        palette: root.palette; visible-height: content.height; content-height: content.content-height;
+        content-y <=> content.content-y;
+    }
+    Text {
+        x: content.x; y: parent.height - 57px; width: max(1px, parent.width - self.x - 197px); height: 48px;
+        text: root.error; wrap: word-wrap; overflow: elide; vertical-alignment: center;
+        font-size: 12px; color: root.palette.ink;
+    }
+
+    Action {
+        x: parent.width - 192px; y: parent.height - 50px; width: 78px; height: 36px;
+        text: root.tr("ยกเลิก", "Cancel"); palette: root.palette; motion: root.animations; quiet: true;
+        clicked => { root.cancel(); }
+    }
+    Action {
+        x: parent.width - 105px; y: parent.height - 50px; width: 89px; height: 36px;
+        text: root.tr("บันทึก", "Save"); palette: root.palette; motion: root.animations; primary: true;
+        clicked => { root.save(); }
+    }
+}

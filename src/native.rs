@@ -1,4 +1,7 @@
 use std::cell::RefCell;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::ptr;
 use std::time::Duration;
 
@@ -11,27 +14,33 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::Dialogs::{
+    CommDlgExtendedError, GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_SPACE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
     NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, HSTRING, PCWSTR, Result, w};
+use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
 
-use crate::panel_model::{Rect, panel_bounds};
+use crate::{
+    hotkey::Hotkey,
+    panel_model::{Rect, panel_bounds},
+};
 
-const HOST_CLASS: PCWSTR = w!("RustSpaceDesktopPanelHost");
-const INSTANCE_NAME: PCWSTR = w!("Local\\RustSpace.DesktopPanel.Instance");
+const HOST_CLASS: PCWSTR = w!("RustSpaceWindowHost");
+const INSTANCE_NAME: PCWSTR = w!("Local\\RustSpace.Instance");
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const REOPEN_MESSAGE: u32 = WM_APP + 2;
 const TRAY_ID: u32 = 1;
-const HOTKEY_ID: i32 = 1;
+const FIRST_HOTKEY_ID: i32 = 1;
+const SECOND_HOTKEY_ID: i32 = 2;
 const TRAY_RETRY_TIMER: usize = 2;
 const TRAY_KEY_SELECT: u32 = NIN_SELECT | 1;
 
@@ -48,7 +57,7 @@ struct HostState {
     icon: HICON,
     taskbar_created: u32,
     tray_v4: bool,
-    hotkey_available: bool,
+    hotkey: Option<(i32, Hotkey)>,
     send: fn(Event),
 }
 
@@ -81,7 +90,7 @@ impl Instance {
         }
         Err(Error::new(
             windows::Win32::Foundation::E_FAIL,
-            "Desktop Panel is still starting",
+            "Rust Space is still starting",
         ))
     }
 }
@@ -100,7 +109,7 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    pub(crate) fn create(send: fn(Event)) -> Result<Self> {
+    pub(crate) fn create(send: fn(Event), shortcut: Hotkey) -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?.into();
             let class = WNDCLASSW {
@@ -115,7 +124,7 @@ impl Host {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 HOST_CLASS,
-                w!("Desktop Panel controls"),
+                w!("Rust Space controls"),
                 WS_POPUP,
                 0,
                 0,
@@ -133,27 +142,21 @@ impl Host {
                     return Err(error);
                 }
             };
-            let hotkey_available = RegisterHotKey(
-                Some(hwnd),
-                HOTKEY_ID,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                VK_SPACE.0 as u32,
-            )
-            .is_ok();
+            let hotkey = register_shortcut(hwnd, FIRST_HOTKEY_ID, shortcut);
             HOST.with_borrow_mut(|state| {
                 *state = Some(HostState {
                     hwnd,
                     icon,
                     taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                     tray_v4: false,
-                    hotkey_available,
+                    hotkey,
                     send,
                 });
             });
             install_tray_icon();
             Ok(Self {
                 hwnd,
-                hotkey_available,
+                hotkey_available: hotkey.is_some(),
             })
         }
     }
@@ -165,8 +168,8 @@ impl Drop for Host {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TRAY_RETRY_TIMER);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &notification(&state));
-                if state.hotkey_available {
-                    let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
+                if let Some((id, _)) = state.hotkey {
+                    let _ = UnregisterHotKey(Some(self.hwnd), id);
                 }
                 let _ = DestroyIcon(state.icon);
             }
@@ -177,26 +180,68 @@ impl Drop for Host {
     }
 }
 
+fn register_shortcut(hwnd: HWND, id: i32, shortcut: Hotkey) -> Option<(i32, Hotkey)> {
+    unsafe {
+        RegisterHotKey(
+            Some(hwnd),
+            id,
+            shortcut.modifiers | MOD_NOREPEAT,
+            u32::from(shortcut.key),
+        )
+        .ok()
+        .map(|()| (id, shortcut))
+    }
+}
+
+pub(crate) fn replace_hotkey(shortcut: Hotkey) -> bool {
+    let changed = HOST.with_borrow_mut(|state| {
+        let Some(state) = state else { return false };
+        if state.hotkey.is_some_and(|(_, current)| current == shortcut) {
+            return true;
+        }
+        let next = if state.hotkey.is_some_and(|(id, _)| id == FIRST_HOTKEY_ID) {
+            SECOND_HOTKEY_ID
+        } else {
+            FIRST_HOTKEY_ID
+        };
+        let Some(registration) = register_shortcut(state.hwnd, next, shortcut) else {
+            return false;
+        };
+        if let Some((previous, _)) = state.hotkey.replace(registration) {
+            unsafe {
+                let _ = UnregisterHotKey(Some(state.hwnd), previous);
+            }
+        }
+        true
+    });
+    if changed {
+        install_tray_icon();
+    }
+    changed
+}
+
 fn tray_icon() -> Result<HICON> {
     const SIZE: usize = 32;
+    let source = image::load_from_memory(include_bytes!("../ui/assets/rust-space.png"))
+        .map_err(|error| Error::new(windows::Win32::Foundation::E_FAIL, error.to_string()))?;
+    let source = source
+        .resize_exact(
+            SIZE as u32,
+            SIZE as u32,
+            image::imageops::FilterType::Triangle,
+        )
+        .into_rgba8();
     let mut mask = [0xff_u8; SIZE * SIZE / 8];
     let mut pixels = [0_u8; SIZE * SIZE * 4];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let corners = !(5..=26).contains(&x) && !(5..=26).contains(&y);
-            if x == 0 || y == 0 || x == SIZE - 1 || y == SIZE - 1 || corners {
-                continue;
-            }
-            let tile = (6..=11).contains(&x) || (13..=18).contains(&x) || (20..=25).contains(&x);
-            let color = if tile && (12..=19).contains(&y) {
-                [126, 188, 238, 255]
-            } else {
-                [52, 65, 56, 255]
-            };
-            let offset = (y * SIZE + x) * 4;
-            pixels[offset..offset + 4].copy_from_slice(&color);
-            mask[y * (SIZE / 8) + x / 8] &= !(0x80 >> (x % 8));
+    for (x, y, pixel) in source.enumerate_pixels() {
+        let [red, green, blue, alpha] = pixel.0;
+        if alpha == 0 {
+            continue;
         }
+        let (x, y) = (x as usize, y as usize);
+        let offset = (y * SIZE + x) * 4;
+        pixels[offset..offset + 4].copy_from_slice(&[blue, green, red, alpha]);
+        mask[y * (SIZE / 8) + x / 8] &= !(0x80 >> (x % 8));
     }
     unsafe {
         CreateIcon(
@@ -221,11 +266,10 @@ fn notification(state: &HostState) -> NOTIFYICONDATAW {
         hIcon: state.icon,
         ..Default::default()
     };
-    let tip = if state.hotkey_available {
-        "Desktop Panel (Ctrl+Alt+Space)"
-    } else {
-        "Desktop Panel"
-    };
+    let tip = state.hotkey.map_or_else(
+        || "Rust Space".into(),
+        |(_, hotkey)| format!("Rust Space ({hotkey})"),
+    );
     for (slot, ch) in info.szTip.iter_mut().zip(tip.encode_utf16()) {
         *slot = ch;
     }
@@ -258,13 +302,13 @@ fn install_tray_icon() {
 fn tray_menu(hwnd: HWND, hotkey_available: bool) -> Option<Event> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let _ = AppendMenuW(menu, MF_STRING, 1, w!("เปิดหรือซ่อน Desktop Panel"));
+        let _ = AppendMenuW(menu, MF_STRING, 1, w!("เปิดหรือซ่อน Rust Space"));
         if !hotkey_available {
             let _ = AppendMenuW(
                 menu,
                 MF_STRING | MF_GRAYED,
                 0,
-                w!("Ctrl+Alt+Space ถูกใช้งานอยู่"),
+                w!("คีย์ลัดเปิดและซ่อนไม่พร้อมใช้งาน"),
             );
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -298,21 +342,29 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let state = HOST.with_borrow(|state| {
-        state
-            .as_ref()
-            .map(|s| (s.taskbar_created, s.tray_v4, s.hotkey_available, s.send))
+        state.as_ref().map(|s| {
+            (
+                s.taskbar_created,
+                s.tray_v4,
+                s.hotkey.map(|(id, _)| id),
+                s.send,
+            )
+        })
     });
-    if let Some((taskbar_created, tray_v4, hotkey_available, send)) = state {
+    if let Some((taskbar_created, tray_v4, hotkey_id, send)) = state {
         let event = match message {
-            WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => Some(Event::Toggle),
+            WM_HOTKEY if hotkey_id.is_some_and(|id| wparam.0 == id as usize) => Some(Event::Toggle),
             WM_TIMER if wparam.0 == TRAY_RETRY_TIMER => {
                 install_tray_icon();
                 None
             }
             REOPEN_MESSAGE => Some(Event::Show),
+            WM_CLOSE => Some(Event::Quit),
             TRAY_MESSAGE => match ((lparam.0 as u32) & 0xffff, tray_v4) {
                 (NIN_SELECT | TRAY_KEY_SELECT, true) | (WM_LBUTTONUP, false) => Some(Event::Toggle),
-                (WM_CONTEXTMENU, true) | (WM_RBUTTONUP, false) => tray_menu(hwnd, hotkey_available),
+                (WM_CONTEXTMENU, true) | (WM_RBUTTONUP, false) => {
+                    tray_menu(hwnd, hotkey_id.is_some())
+                }
                 _ => None,
             },
             _ if taskbar_created != 0 && taskbar_created == message => {
@@ -335,7 +387,53 @@ pub(crate) fn setup_dpi() {
     }
 }
 
-pub(crate) fn pointer_panel_rect() -> Option<Rect> {
+pub(crate) fn choose_wallpaper(
+    window: &slint::Window,
+    english: bool,
+) -> std::io::Result<Option<PathBuf>> {
+    let provider = window.window_handle();
+    let handle = provider
+        .window_handle()
+        .ok()
+        .and_then(|raw| match raw.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut path = vec![0u16; 32_768];
+    let mut options = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: handle,
+        lpstrFilter: w!("JPEG, PNG, WebP\0*.jpg;*.jpeg;*.png;*.webp\0"),
+        lpstrTitle: if english {
+            w!("Choose a wallpaper")
+        } else {
+            w!("เลือกภาพวอลเปเปอร์")
+        },
+        lpstrFile: PWSTR(path.as_mut_ptr()),
+        nMaxFile: path.len() as u32,
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut options).as_bool() } {
+        let length = path
+            .iter()
+            .position(|&character| character == 0)
+            .unwrap_or(path.len());
+        return Ok(Some(PathBuf::from(OsString::from_wide(&path[..length]))));
+    }
+    let error = unsafe { CommDlgExtendedError() };
+    if error.0 == 0 {
+        Ok(None)
+    } else {
+        Err(std::io::Error::other(format!(
+            "Wallpaper file picker error {}",
+            error.0
+        )))
+    }
+}
+
+pub(crate) fn pointer_panel_rect(proportions: (i32, i32)) -> Option<Rect> {
     unsafe {
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor).ok()?;
@@ -346,12 +444,15 @@ pub(crate) fn pointer_panel_rect() -> Option<Rect> {
         };
         GetMonitorInfoW(monitor, &mut monitor_info).ok().ok()?;
         let work = monitor_info.rcWork;
-        Some(panel_bounds(Rect {
-            x: work.left,
-            y: work.top,
-            width: work.right - work.left,
-            height: work.bottom - work.top,
-        }))
+        Some(panel_bounds(
+            Rect {
+                x: work.left,
+                y: work.top,
+                width: work.right - work.left,
+                height: work.bottom - work.top,
+            },
+            proportions,
+        ))
     }
 }
 
@@ -412,7 +513,7 @@ pub(crate) fn startup_error(detail: &str) {
         MessageBoxW(
             None,
             &HSTRING::from(detail),
-            w!("Desktop Panel"),
+            w!("Rust Space"),
             MB_OK | MB_ICONERROR,
         );
     }

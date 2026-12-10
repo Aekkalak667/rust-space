@@ -1,0 +1,213 @@
+import { Action, CategoryRow, Palette, ScrollThumb } from "./controls.slint";
+
+export struct CategoryTile {
+    id: int,
+    name: string,
+    glyph: string,
+    indicator: color,
+    count: int,
+    manual: bool,
+}
+
+export component CategoryEditor inherits Rectangle {
+    in property <Palette> palette;
+    in property <bool> english;
+    in property <bool> motion: true;
+    in property <string> error;
+    in property <[string]> glyphs;
+    callback submit(string, bool, string, int, int);
+    callback cancel();
+
+    private property <bool> manual: true;
+    private property <bool> organization-open;
+    private property <int> color-choice;
+    private property <int> glyph-choice;
+    private property <length> glyph-bottom: 186px + ceil(glyphs.length / 6) * 32px;
+    pure function tr(th: string, en: string) -> string { return english ? en : th; }
+
+    background: palette.panel;
+    border-radius: 20px;
+
+    form := Flickable {
+        x: 18px; y: 18px; width: parent.width - 43px; height: max(1px, parent.height - 83px);
+        content-width: self.width;
+        content-height: max(self.height, root.glyph-bottom + (root.manual ? 50px : 100px) + (root.organization-open ? 74px : 0px));
+        interactive: true;
+
+        Text {
+            text: root.tr("เพิ่มหมวด", "Add category"); color: root.palette.ink;
+            font-size: 23px; font-weight: 690;
+        }
+        Rectangle {
+            y: 44px; width: parent.width; height: 42px;
+            background: root.palette.control; border-radius: 8px;
+            border-width: name-input.has-focus ? 1px : 0px; border-color: root.palette.accent;
+            Text {
+                x: 10px; width: parent.width - 20px; height: parent.height;
+                visible: name-input.text == "";
+                text: root.tr("ชื่อหมวด", "Category name");
+                color: root.palette.muted; vertical-alignment: center; font-size: 15px;
+            }
+            name-input := TextInput {
+                x: 10px; width: parent.width - 20px; height: parent.height;
+                single-line: true; vertical-alignment: center; color: root.palette.ink;
+                accessible-label: root.tr("ชื่อหมวด", "Category name"); font-size: 15px;
+                accepted => { root.submit(name-input.text, root.manual, suffix.text, root.color-choice, root.glyph-choice); }
+            }
+        }
+
+        Text { y: 98px; text: root.tr("สีหมวด", "Category color"); color: root.palette.muted; font-size: 13px; }
+        for color[index] in [#b099f5,#90d6b8,#ffb38e,#9dc7ff,#f0aacf,#f9d380,#bec8d9,#b6d58d] : Rectangle {
+            x: index * (parent.width / 8); y: 120px; width: max(22px,parent.width / 8 - 5px); height: 32px;
+            border-radius: 8px; background: root.palette.sidebar;
+            border-width: root.color-choice == index ? 1px : 0px; border-color: root.palette.accent;
+            Rectangle {
+                x: (parent.width - self.width) / 2; y: 8px; width: 16px; height: 16px; border-radius: 4px;
+                background: color;
+            }
+            Action {
+                width: parent.width; height: parent.height; quiet: true;
+                palette: root.palette; motion: root.motion;
+                description: root.tr("สีหมวด ", "Category color ") + (index + 1);
+                clicked => { root.color-choice = index; }
+            }
+        }
+
+        Text { y: 164px; text: root.tr("ไอคอน", "Icon"); color: root.palette.muted; font-size: 13px; }
+        for glyph[index] in root.glyphs : Action {
+            x: mod(index, 6) * parent.width / 6; y: 186px + floor(index / 6) * 32px;
+            width: max(20px, parent.width / 6 - 5px); height: 28px;
+            text: glyph; active: root.glyph-choice == index;
+            palette: root.palette; motion: root.motion;
+            description: root.tr("ไอคอนหมวด ", "Category icon ") + (index + 1);
+            clicked => { root.glyph-choice = index; }
+        }
+
+        Action {
+            y: root.glyph-bottom + 5px; width: parent.width; height: 34px;
+            text: (root.manual ? root.tr("จัดเอง", "Manual") : root.tr("ตามนามสกุล", "By file extension")) + "  ▾";
+            active: root.organization-open;
+            description: root.tr("วิธีจัดหมวด", "Organization method");
+            palette: root.palette; motion: root.motion;
+            clicked => { root.organization-open = !root.organization-open; }
+        }
+        if root.organization-open : Rectangle {
+            y: root.glyph-bottom + 43px; width: parent.width; height: 69px;
+            border-radius: 8px; background: root.palette.sidebar;
+            for title[index] in [root.tr("จัดเอง", "Manual"), root.tr("ตามนามสกุล", "By file extension")] : Action {
+                x: 3px; y: 3px + index * 32px; width: parent.width - 6px; height: 29px;
+                text: title; active: root.manual == (index == 0);
+                palette: root.palette; motion: root.motion; quiet: true;
+                clicked => { root.manual = index == 0; root.organization-open = false; }
+            }
+        }
+
+        Rectangle {
+            visible: !root.manual; y: root.glyph-bottom + 50px + (root.organization-open ? 74px : 0px);
+            width: parent.width; height: 37px;
+            background: root.palette.control; border-radius: 7px;
+            Text {
+                x: 10px; width: parent.width - 20px; height: parent.height;
+                visible: suffix.text == "";
+                text: root.tr("นามสกุล เช่น pdf", "Extension, e.g. pdf"); color: root.palette.muted;
+                vertical-alignment: center; font-size: 14px;
+            }
+            suffix := TextInput {
+                x: 10px; width: parent.width - 20px; height: parent.height;
+                single-line: true; vertical-alignment: center; font-size: 14px; color: root.palette.ink;
+                accessible-label: root.tr("นามสกุลไฟล์", "File extension");
+                accepted => { root.submit(name-input.text, root.manual, suffix.text, root.color-choice, root.glyph-choice); }
+            }
+        }
+    }
+
+    ScrollThumb {
+        x: parent.width - 19px; y: form.y; height: form.height;
+        palette: root.palette; content-height: form.content-height; visible-height: form.height;
+        content-y <=> form.content-y;
+    }
+    Text {
+        x: 18px; y: parent.height - 72px; width: parent.width - 36px; height: 18px;
+        text: root.error; visible: root.error != "";
+        color: root.palette.error; font-size: 12px; overflow: elide;
+    }
+    Action {
+        x: parent.width - 179px; y: parent.height - 49px; width: 70px; height: 34px;
+        text: root.tr("ยกเลิก", "Cancel"); quiet: true; palette: root.palette; motion: root.motion;
+        clicked => { root.cancel(); }
+    }
+    Action {
+        x: parent.width - 100px; y: parent.height - 49px; width: 83px; height: 34px;
+        text: root.tr("สร้างหมวด", "Create"); primary: true; palette: root.palette; motion: root.motion;
+        clicked => { root.submit(name-input.text, root.manual, suffix.text, root.color-choice, root.glyph-choice); }
+    }
+}
+
+export component AssignSheet inherits Rectangle {
+    in property <Palette> palette;
+    in property <bool> english;
+    in property <bool> motion: true;
+    in property <bool> can-move;
+    in property <int> chosen-count;
+    in property <[CategoryTile]> targets;
+    in property <string> error;
+    callback apply(int, bool);
+    callback cancel();
+
+    private property <int> target: -1;
+    pure function tr(th: string, en: string) -> string { return english ? en : th; }
+
+    background: palette.panel;
+    border-radius: 20px;
+    Text {
+        x: 18px; y: 17px; width: parent.width - 36px; height: 31px;
+        text: root.tr("จัดหมวด ", "Organize ") + root.chosen-count + root.tr(" รายการ", " items");
+        color: root.palette.ink; font-size: 21px; font-weight: 700; overflow: elide;
+    }
+    Text {
+        x: 18px; y: 56px; width: parent.width - 36px; height: 24px;
+        text: root.targets.length == 0 ? root.tr("เพิ่มหมวดที่จัดเองก่อน", "Create a manual category first") : root.tr("เลือกหมวดปลายทาง", "Choose a destination");
+        color: root.palette.muted; font-size: 14px; overflow: elide;
+    }
+    list := Flickable {
+        x: 17px; y: 87px; width: parent.width - 45px; height: max(1px,parent.height - 155px);
+        content-width: self.width; content-height: max(self.height, root.targets.length * 41px);
+        interactive: true;
+        for row[index] in root.targets : CategoryRow {
+            y: index * 41px; width: parent.width; height: 37px;
+            name: row.name; symbol: row.glyph; indicator: row.indicator; count: row.count;
+            palette: root.palette; motion: root.motion;
+            active: root.target == row.id;
+            clicked => { root.target = row.id; }
+        }
+    }
+    ScrollThumb {
+        x: parent.width - 22px; y: list.y;
+        height: list.height; palette: root.palette;
+        content-height: list.content-height; visible-height: list.height;
+        content-y <=> list.content-y;
+    }
+    Text {
+        x: 17px; y: parent.height - 68px; width: parent.width - 34px; height: 17px;
+        text: root.error; visible: root.error != "";
+        color: root.palette.error; font-size: 12px; overflow: elide;
+    }
+    Action {
+        x: 16px; y: parent.height - 47px; width: 68px; height: 33px;
+        text: root.tr("ยกเลิก", "Cancel"); palette: root.palette;
+        quiet: true; motion: root.motion;
+        clicked => { root.cancel(); }
+    }
+    if root.can-move : Action {
+        x: parent.width - 198px; y: parent.height - 47px; width: 84px; height: 33px;
+        text: root.tr("ย้ายเข้าหมวด", "Move"); palette: root.palette;
+        motion: root.motion; enabled: root.target >= 0;
+        clicked => { root.apply(root.target, true); }
+    }
+    Action {
+        x: parent.width - 106px; y: parent.height - 47px; width: 90px; height: 33px;
+        text: root.tr("เพิ่มเข้าหมวด", "Add"); palette: root.palette; primary: true;
+        motion: root.motion; enabled: root.target >= 0;
+        clicked => { root.apply(root.target, false); }
+    }
+}

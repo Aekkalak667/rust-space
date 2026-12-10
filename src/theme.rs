@@ -1,157 +1,88 @@
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use serde::{Deserialize, Serialize};
+use slint::Color;
 
-use slint::{Color, Image, Rgba8Pixel, SharedPixelBuffer};
+use crate::Palette;
 
-use crate::GlassColors;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Theme {
     #[default]
-    Auto,
-    Blue,
-    Lavender,
-    Sage,
-    Midnight,
-    Sunset,
+    Graphite,
+    Glass,
+    Ivory,
 }
 
 impl Theme {
-    pub(crate) const ALL: [Self; 6] = [
-        Self::Auto,
-        Self::Blue,
-        Self::Lavender,
-        Self::Sage,
-        Self::Midnight,
-        Self::Sunset,
-    ];
+    pub(crate) fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Glass,
+            2 => Self::Ivory,
+            _ => Self::Graphite,
+        }
+    }
 
     pub(crate) fn index(self) -> i32 {
         self as i32
     }
 
-    fn key(self) -> &'static str {
+    pub(crate) fn palette(self, wallpaper: Sample) -> Palette {
         match self {
-            Self::Auto => "auto",
-            Self::Blue => "blue",
-            Self::Lavender => "lavender",
-            Self::Sage => "sage",
-            Self::Midnight => "midnight",
-            Self::Sunset => "sunset",
-        }
-    }
-
-    fn parse(key: &str) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|theme| theme.key() == key.trim())
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn load(path: Option<&Path>) -> Self {
-        path.and_then(|path| fs::read_to_string(path).ok())
-            .as_deref()
-            .map(Self::parse)
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn save(self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let temporary = path.with_extension("tmp");
-        fs::write(&temporary, self.key())?;
-        fs::rename(temporary, path)
-    }
-
-    pub(crate) fn colors(self, wallpaper: Sample) -> GlassColors {
-        let (accent, dark) = match self {
-            Self::Auto => (wallpaper.accent, wallpaper.dark),
-            Self::Blue => ([56, 120, 199], false),
-            Self::Lavender => ([116, 73, 181], false),
-            Self::Sage => ([56, 112, 80], false),
-            Self::Midnight => ([89, 175, 232], true),
-            Self::Sunset => return sunset(),
-        };
-        let glass = mix(
-            if dark { [15, 20, 35] } else { [249, 251, 255] },
-            accent,
-            16,
-        );
-        let deep = mix(glass, accent, if dark { 9 } else { 13 });
-        let ink = if dark { [249, 251, 255] } else { [16, 28, 46] };
-        let muted = if dark { [214, 224, 239] } else { [42, 58, 81] };
-        let focus = mix(
-            if dark { [225, 243, 255] } else { [18, 34, 72] },
-            accent,
-            36,
-        );
-        GlassColors {
-            glass: alpha(glass, 246),
-            deep_glass: alpha(deep, 250),
-            light_bloom: alpha(mix(accent, [255, 255, 255], 48), if dark { 25 } else { 57 }),
-            color_bloom: alpha(accent, if dark { 56 } else { 43 }),
-            highlight: alpha([255, 255, 255], if dark { 66 } else { 145 }),
-            shadow: alpha([11, 18, 35], if dark { 82 } else { 58 }),
-            ink: alpha(ink, 255),
-            muted: alpha(muted, 255),
-            focus: alpha(focus, 255),
-            line: alpha(mix(muted, accent, 26), 65),
-            control: alpha(mix(glass, [255, 255, 255], if dark { 8 } else { 57 }), 228),
-            active_control: alpha(mix(glass, [255, 255, 255], if dark { 16 } else { 95 }), 245),
-            hover: alpha(accent, if dark { 52 } else { 35 }),
-            selection: alpha(accent, if dark { 90 } else { 66 }),
-            selected_text_bg: alpha(if dark { [44, 81, 134] } else { [43, 74, 126] }, 255),
-            error: alpha(if dark { [255, 201, 199] } else { [126, 27, 35] }, 255),
+            Self::Graphite => Palette {
+                panel: hex(0x1c1e29),
+                sidebar: hex(0x171924),
+                control: hex(0x252737),
+                hover: hex(0x2d2f43),
+                ink: hex(0xf4f3ff),
+                muted: hex(0xb0afc3),
+                accent: hex(0xc8b9ff),
+                selection: hex(0x33304e),
+                primary: hex(0x754dcb),
+                shadow: Color::from_argb_u8(116, 11, 12, 24),
+                error: hex(0xffc2c9),
+            },
+            Self::Glass => Palette {
+                panel: rgb(
+                    mix(
+                        [40, 46, 70],
+                        wallpaper.accent,
+                        if wallpaper.dark { 9 } else { 6 },
+                    ),
+                    245,
+                ),
+                sidebar: hex(0x222840),
+                control: hex(0x363d58),
+                hover: hex(0x3b4564),
+                ink: hex(0xf5f6ff),
+                muted: hex(0xc2c8e2),
+                accent: hex(0xc0d7ff),
+                selection: hex(0x354d72),
+                primary: hex(0x5a62b7),
+                shadow: Color::from_argb_u8(100, 11, 12, 24),
+                error: hex(0xffc8cc),
+            },
+            Self::Ivory => Palette {
+                panel: hex(0xfffaf2),
+                sidebar: hex(0xf6efe7),
+                control: hex(0xeee7e3),
+                hover: hex(0xf3e9ea),
+                ink: hex(0x2b2330),
+                muted: hex(0x665b69),
+                accent: hex(0x624197),
+                selection: hex(0xeadff6),
+                primary: hex(0x7047ad),
+                shadow: Color::from_argb_u8(88, 40, 28, 33),
+                error: hex(0x8f263c),
+            },
         }
     }
 }
 
-fn sunset() -> GlassColors {
-    GlassColors {
-        glass: alpha([240, 168, 145], 246),
-        deep_glass: alpha([215, 132, 165], 250),
-        light_bloom: alpha([255, 209, 131], 165),
-        color_bloom: alpha([187, 70, 129], 112),
-        highlight: alpha([255, 239, 220], 155),
-        shadow: alpha([52, 26, 47], 70),
-        ink: alpha([47, 22, 38], 255),
-        muted: alpha([74, 34, 55], 255),
-        focus: alpha([107, 42, 80], 255),
-        line: alpha([101, 48, 79], 65),
-        control: alpha([255, 223, 207], 224),
-        active_control: alpha([255, 239, 230], 245),
-        hover: alpha([255, 224, 197], 110),
-        selection: alpha([255, 239, 218], 172),
-        selected_text_bg: alpha([108, 43, 80], 255),
-        error: alpha([97, 18, 39], 255),
-    }
+fn hex(color: u32) -> Color {
+    Color::from_rgb_u8((color >> 16) as u8, (color >> 8) as u8, color as u8)
 }
 
-pub(crate) fn surface_grain() -> Image {
-    const SIZE: u32 = 128;
-    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(SIZE, SIZE);
-    let mut noise = 0xc46a_27e5_u32;
-    for pixel in buffer.make_mut_slice() {
-        noise ^= noise << 13;
-        noise ^= noise >> 17;
-        noise ^= noise << 5;
-        let tone = if noise & 0x10 == 0 { 0 } else { 255 };
-        *pixel = Rgba8Pixel {
-            r: tone,
-            g: tone,
-            b: tone,
-            a: (noise & 0x0f) as u8,
-        };
-    }
-    Image::from_rgba8(buffer)
-}
-
-pub(crate) fn settings_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|directory| directory.join("DesktopPanel").join("theme.txt"))
+fn rgb([red, green, blue]: [u8; 3], opacity: u8) -> Color {
+    Color::from_argb_u8(opacity, red, green, blue)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -171,57 +102,43 @@ impl Default for Sample {
 
 impl Sample {
     pub(crate) fn from_pixels(pixels: impl IntoIterator<Item = [u8; 3]>) -> Self {
-        let mut total = [0_u64; 3];
-        let mut colors = [0_u64; 3];
-        let mut weight_sum = 0;
+        let mut totals = [0_u64; 3];
+        let mut weighted = [0_u64; 3];
+        let mut sum = 0;
         let mut count = 0;
-        for pixel in pixels {
-            let span = u64::from(pixel.iter().max().unwrap() - pixel.iter().min().unwrap());
+        for [red, green, blue] in pixels {
+            let pixel = [red, green, blue];
+            let span = u64::from(*pixel.iter().max().unwrap() - *pixel.iter().min().unwrap());
             let weight = span * span;
             for (index, channel) in pixel.into_iter().enumerate() {
-                let channel = u64::from(channel);
-                total[index] += channel;
-                colors[index] += channel * weight;
+                totals[index] += u64::from(channel);
+                weighted[index] += u64::from(channel) * weight;
             }
-            weight_sum += weight;
+            sum += weight;
             count += 1;
         }
         if count == 0 {
             return Self::default();
         }
-        let average = total.map(|channel| (channel / count) as u8);
+        let average = totals.map(|channel| (channel / count) as u8);
+        let brightness =
+            u32::from(average[0]) * 21 + u32::from(average[1]) * 72 + u32::from(average[2]) * 7;
         Self {
-            accent: if weight_sum / count < 100 {
+            accent: if sum / count < 100 {
                 mix(average, Self::default().accent, 48)
             } else {
-                colors.map(|channel| (channel / weight_sum) as u8)
+                weighted.map(|channel| (channel / sum) as u8)
             },
-            dark: luminance(average) < 0.20,
+            dark: brightness < 110 * 100,
         }
     }
 }
 
-fn mix(first: [u8; 3], second: [u8; 3], percent: u32) -> [u8; 3] {
+fn mix(first: [u8; 3], second: [u8; 3], percent: u16) -> [u8; 3] {
     std::array::from_fn(|index| {
-        ((u32::from(first[index]) * (100 - percent) + u32::from(second[index]) * percent) / 100)
+        ((u16::from(first[index]) * (100 - percent) + u16::from(second[index]) * percent) / 100)
             as u8
     })
-}
-
-fn luminance(color: [u8; 3]) -> f64 {
-    let [red, green, blue] = color.map(|value| {
-        let value = f64::from(value) / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    });
-    red * 0.2126 + green * 0.7152 + blue * 0.0722
-}
-
-fn alpha([red, green, blue]: [u8; 3], opacity: u8) -> Color {
-    Color::from_argb_u8(opacity, red, green, blue)
 }
 
 #[cfg(test)]
@@ -229,42 +146,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automatic_theme_responds_to_wallpaper_color_and_brightness() {
-        let coral = Sample::from_pixels([[234, 135, 110]; 12]);
-        let deep_blue = Sample::from_pixels([[17, 42, 104]; 12]);
-        assert_eq!(coral.accent, [234, 135, 110]);
-        assert!(!coral.dark);
-        assert!(deep_blue.dark);
+    fn only_glass_changes_with_the_desktop_wallpaper() {
+        let daylight = Sample::from_pixels([[231, 138, 105]; 3]);
+        let night = Sample::from_pixels([[24, 32, 89]; 3]);
         assert_ne!(
-            Theme::Auto.colors(coral).ink,
-            Theme::Auto.colors(deep_blue).ink
+            Theme::Glass.palette(daylight).panel,
+            Theme::Glass.palette(night).panel
         );
         assert_eq!(
-            Theme::Sage.colors(coral).ink,
-            Theme::Sage.colors(deep_blue).ink
+            Theme::Graphite.palette(daylight).panel,
+            Theme::Graphite.palette(night).panel
         );
-    }
-
-    #[test]
-    fn themes_round_trip_and_unknown_values_use_automatic() {
-        for theme in Theme::ALL {
-            assert_eq!(Theme::parse(theme.key()), theme);
-        }
-        assert_eq!(Theme::parse("unknown-theme"), Theme::Auto);
-    }
-
-    #[test]
-    fn saturated_theme_has_an_opaque_readable_material() {
-        let colors = Theme::Sunset.colors(Sample::default());
-        for surface in [colors.glass, colors.deep_glass] {
-            assert!(surface.alpha() >= 245);
-            let background = luminance([surface.red(), surface.green(), surface.blue()]);
-            let foreground = luminance([
-                colors.muted.red(),
-                colors.muted.green(),
-                colors.muted.blue(),
-            ]);
-            assert!((background + 0.05) / (foreground + 0.05) >= 4.5);
-        }
+        assert_eq!(
+            Theme::Ivory.palette(daylight).panel,
+            Theme::Ivory.palette(night).panel
+        );
     }
 }

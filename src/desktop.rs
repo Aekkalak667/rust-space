@@ -1,7 +1,10 @@
+use std::collections::VecDeque;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender, TryRecvError};
 
-use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, SIZE};
+use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, HANDLE, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC,
@@ -10,22 +13,34 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IServiceProvider,
 };
+use windows::Win32::System::SystemServices::SFGAO_FOLDER;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CSIDL_DESKTOP, IEnumIDList, IFolderView, ILCombine, IPersistFolder2, IShellBrowser,
+    CSIDL_DESKTOP, IEnumIDList, IFolderView, ILCombine, IPersistFolder2, IShellBrowser, IShellItem,
     IShellItemImageFactory, IShellWindows, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST,
     SEE_MASK_NOASYNC, SHCreateItemFromIDList, SHELLEXECUTEINFOW, SHGetNameFromIDList,
-    SID_STopLevelBrowser, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY, SVGIO_ALLVIEW, SWC_DESKTOP,
-    SWFO_NEEDDISPATCH, ShellExecuteExW, ShellWindows,
+    SID_STopLevelBrowser, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY, SVGIO_ALLVIEW, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+    ShellExecuteExW, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNORMAL, TranslateMessage,
+    DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, QS_ALLINPUT, SW_SHOWNORMAL, TranslateMessage,
 };
-use windows::core::{Error, Interface, Result};
+use windows::core::{Error, Interface, PCWSTR, Result};
+
+use crate::catalog::FileMeta;
 
 pub(crate) enum Command {
     Refresh(u64),
+    LoadIcons {
+        generation: u64,
+        items: Vec<(usize, i32)>,
+    },
+    PauseIcons,
+    Shutdown,
     Open {
         generation: u64,
         index: usize,
@@ -36,7 +51,7 @@ pub(crate) enum Command {
 pub(crate) enum Event {
     Snapshot {
         generation: u64,
-        result: std::result::Result<Vec<String>, String>,
+        result: std::result::Result<Vec<FileMeta>, String>,
     },
     Icon {
         generation: u64,
@@ -55,75 +70,110 @@ pub(crate) struct IconPixels {
     pub(crate) rgba: Vec<u8>,
 }
 
-pub(crate) fn start(
-    send_event: impl Fn(Event) + Send + 'static,
-) -> std::io::Result<Sender<Command>> {
+pub(crate) struct ShellSender {
+    sender: Sender<Command>,
+    wake: Arc<OwnedHandle>,
+}
+
+impl ShellSender {
+    pub(crate) fn send(
+        &self,
+        command: Command,
+    ) -> std::result::Result<(), mpsc::SendError<Command>> {
+        self.sender.send(command)?;
+        let _ = unsafe { SetEvent(HANDLE(self.wake.as_raw_handle())) };
+        Ok(())
+    }
+}
+
+impl Drop for ShellSender {
+    fn drop(&mut self) {
+        let _ = self.send(Command::Shutdown);
+    }
+}
+
+pub(crate) fn start(send_event: impl Fn(Event) + Send + 'static) -> std::io::Result<ShellSender> {
+    let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let wake = Arc::new(unsafe { OwnedHandle::from_raw_handle(event.0) });
+    let worker_event = wake.clone();
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
-        .name("desktop-shell".into())
+        .name("rust-space-shell".into())
         .spawn(move || {
             let apartment = Apartment::initialize();
             let mut generation = 0;
-            let mut entries: Vec<Entry> = Vec::new();
-            let mut next_icon = 0;
+            let mut ids: Vec<Pidl> = Vec::new();
+            let mut pending = VecDeque::new();
             loop {
                 pump_messages();
-                let command = match receiver.try_recv() {
-                    Ok(command) => command,
-                    Err(TryRecvError::Disconnected) => break,
-                    Err(TryRecvError::Empty) => {
-                        if let Some(entry) = entries.get(next_icon) {
-                            if let Some(icon) = read_icon(&entry.id) {
-                                send_event(Event::Icon {
-                                    generation,
-                                    index: next_icon,
-                                    icon,
-                                });
-                            }
-                            next_icon += 1;
-                            continue;
-                        }
-                        match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
-                            Ok(command) => command,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        }
-                    }
-                };
-                match command {
-                    Command::Refresh(id) => {
-                        generation = id;
-                        entries.clear();
-                        next_icon = 0;
+                match receiver.try_recv() {
+                    Ok(Command::Refresh(revision)) => {
+                        generation = revision;
+                        ids.clear();
+                        pending.clear();
                         let result = match &apartment {
                             Ok(_) => read_desktop(),
                             Err(error) => Err(error.clone()),
                         }
-                        .map(|new_entries| {
-                            entries = new_entries;
-                            entries.iter().map(|entry| entry.name.clone()).collect()
+                        .map(|entries| {
+                            let (new_ids, data) = entries
+                                .into_iter()
+                                .map(|entry| (entry.id, entry.meta))
+                                .unzip();
+                            ids = new_ids;
+                            data
                         })
                         .map_err(|error| error.to_string());
                         send_event(Event::Snapshot { generation, result });
                     }
-                    Command::Open {
-                        generation: expected_generation,
+                    Ok(Command::LoadIcons {
+                        generation: revision,
+                        items,
+                    }) if revision == generation => {
+                        for item in items {
+                            if !pending.contains(&item) {
+                                pending.push_back(item);
+                            }
+                        }
+                    }
+                    Ok(Command::PauseIcons) => pending.clear(),
+                    Ok(Command::LoadIcons { .. }) => {}
+                    Ok(Command::Open {
+                        generation: revision,
                         index,
                         request,
-                    } => {
-                        let result =
-                            match current_entry(&entries, generation, expected_generation, index) {
-                                Some(entry) => {
-                                    open_entry(&entry.id).map_err(|error| error.to_string())
-                                }
-                                None => Err("รายการเปลี่ยนแล้ว กรุณาเปิดแผงใหม่".into()),
-                            };
+                    }) => {
+                        let result = current_entry(&ids, generation, revision, index)
+                            .ok_or_else(|| "Desktop changed".to_owned())
+                            .and_then(|pidl| open_entry(pidl).map_err(|error| error.to_string()));
                         send_event(Event::Opened { request, result });
+                    }
+                    Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => {
+                        if let Some((index, edge)) = pending.pop_front() {
+                            if let Some(icon) = ids.get(index).and_then(|id| read_icon(id, edge)) {
+                                send_event(Event::Icon {
+                                    generation,
+                                    index,
+                                    icon,
+                                });
+                            }
+                            continue;
+                        }
+                        unsafe {
+                            MsgWaitForMultipleObjectsEx(
+                                Some(&[HANDLE(worker_event.as_raw_handle())]),
+                                u32::MAX,
+                                QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE,
+                            );
+                        }
                     }
                 }
             }
         })?;
-    Ok(sender)
+    Ok(ShellSender { sender, wake })
 }
 
 fn current_entry<T>(entries: &[T], generation: u64, expected: u64, index: usize) -> Option<&T> {
@@ -180,7 +230,7 @@ impl Drop for Pidl {
 }
 
 struct Entry {
-    name: String,
+    meta: FileMeta,
     id: Pidl,
 }
 
@@ -215,18 +265,35 @@ fn read_desktop() -> Result<Vec<Entry>> {
             }
             let relative = Pidl::new(relative[0])?;
             let id = Pidl::new(ILCombine(Some(parent.as_ptr()), Some(relative.as_ptr())))?;
-            let name = SHGetNameFromIDList(id.as_ptr(), SIGDN_NORMALDISPLAY)?;
-            if name.is_null() {
-                return Err(Error::from_hresult(E_FAIL));
-            }
-            let display_name = String::from_utf16_lossy(name.as_wide());
-            CoTaskMemFree(Some(name.0.cast()));
+            let display_name = shell_name(&id, SIGDN_NORMALDISPLAY)?;
+            let path = shell_name(&id, SIGDN_FILESYSPATH).ok();
+            let identity = path
+                .clone()
+                .or_else(|| shell_name(&id, SIGDN_DESKTOPABSOLUTEPARSING).ok());
+            let folder = path
+                .as_deref()
+                .is_some_and(|path| std::path::Path::new(path).extension().is_some())
+                && SHCreateItemFromIDList::<IShellItem>(id.as_ptr())
+                    .and_then(|item| item.GetAttributes(SFGAO_FOLDER))
+                    .map_or(true, |attributes| attributes.contains(SFGAO_FOLDER));
             entries.push(Entry {
-                name: display_name,
+                meta: FileMeta::new(display_name, identity, path.as_deref(), folder),
                 id,
             });
         }
         Ok(entries)
+    }
+}
+
+fn shell_name(id: &Pidl, format: SIGDN) -> Result<String> {
+    unsafe {
+        let value = SHGetNameFromIDList(id.as_ptr(), format)?;
+        if value.is_null() {
+            return Err(Error::from_hresult(E_FAIL));
+        }
+        let display = String::from_utf16_lossy(value.as_wide());
+        CoTaskMemFree(Some(value.0.cast()));
+        Ok(display)
     }
 }
 
@@ -262,12 +329,12 @@ impl Drop for MemoryDc {
     }
 }
 
-fn read_icon(id: &Pidl) -> Option<IconPixels> {
+fn read_icon(id: &Pidl, edge: i32) -> Option<IconPixels> {
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromIDList(id.as_ptr()).ok()?;
         let bitmap = IconBitmap(
             factory
-                .GetImage(SIZE { cx: 48, cy: 48 }, SIIGBF_ICONONLY)
+                .GetImage(SIZE { cx: edge, cy: edge }, SIIGBF_ICONONLY)
                 .ok()?,
         );
         let mut dimensions = BITMAP::default();
@@ -339,11 +406,15 @@ mod tests {
     fn reads_desktop_names_and_valid_icon_pixels() {
         let _apartment = super::Apartment::initialize().expect("initialize Shell COM");
         let entries = super::read_desktop().expect("enumerate the Explorer Desktop view");
-        assert!(entries.iter().all(|entry| !entry.name.trim().is_empty()));
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !entry.meta.name.trim().is_empty())
+        );
         for icon in entries
             .iter()
             .take(12)
-            .filter_map(|entry| super::read_icon(&entry.id))
+            .filter_map(|entry| super::read_icon(&entry.id, 48))
         {
             assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
             assert!(icon.rgba.chunks_exact(4).any(|pixel| pixel[3] > 0));
