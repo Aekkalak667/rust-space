@@ -119,15 +119,24 @@ impl FileMeta {
     }
 
     pub(crate) fn tile(&self) -> DesktopTile {
-        let (kind, swatch, badge) = match (self.has_path, self.folder, self.extension.as_str()) {
+        let (kind, swatch, label) = match (self.has_path, self.folder, self.extension.as_str()) {
             (false, _, _) | (_, false, "lnk" | "url" | "exe" | "msi" | "appref-ms") => {
-                (TileKind::Shell, 0, String::new())
+                (TileKind::Shell, 0, "")
             }
             (_, true, _) => {
                 let swatch = self.searchable.bytes().fold(0u32, |hash, byte| {
                     hash.wrapping_mul(31).wrapping_add(u32::from(byte))
                 }) % 6;
-                (TileKind::Folder, swatch as i32, String::new())
+                (TileKind::Folder, swatch as i32, "")
+            }
+            (_, false, extension @ ("zip" | "zipx" | "cab")) => (TileKind::Archive, 4, extension),
+            (_, false, "rar") => (TileKind::Archive, 5, "RAR"),
+            (_, false, "7z") => (TileKind::Archive, 1, "7Z"),
+            (_, false, extension @ ("tar" | "tgz" | "tbz" | "tbz2" | "txz" | "tzst")) => {
+                (TileKind::Archive, 2, extension)
+            }
+            (_, false, extension @ ("gz" | "bz2" | "xz" | "zst" | "lz4")) => {
+                (TileKind::Archive, 0, extension)
             }
             (_, false, extension) => {
                 let (swatch, label) = match extension {
@@ -141,17 +150,16 @@ impl FileMeta {
                             extension
                         },
                     ),
-                    "zip" | "7z" | "rar" | "gz" | "tar" => (4, extension),
                     _ => (0, extension),
                 };
-                let badge = label
-                    .chars()
-                    .take(4)
-                    .collect::<String>()
-                    .to_ascii_uppercase();
-                (TileKind::Paper, swatch, badge)
+                (TileKind::Paper, swatch, label)
             }
         };
+        let badge = label
+            .chars()
+            .take(4)
+            .collect::<String>()
+            .to_ascii_uppercase();
         DesktopTile {
             name: self.name.as_str().into(),
             kind,
@@ -224,6 +232,24 @@ mod tests {
         assert_eq!(folder.tile().kind, TileKind::Folder);
         let shortcut = FileMeta::new("Studio".into(), None, Some("Studio.lnk"), false);
         assert_eq!(shortcut.tile().kind, TileKind::Shell);
+    }
+
+    #[test]
+    fn archive_files_get_zipped_artwork_even_when_explorer_hides_the_extension() {
+        for (path, badge) in [
+            ("Backup.ZIP", "ZIP"),
+            ("Backup.RAR", "RAR"),
+            ("Backup.7z", "7Z"),
+            ("Backup.TGZ", "TGZ"),
+            ("Backup.tar.gz", "GZ"),
+            ("Backup.CAB", "CAB"),
+        ] {
+            let tile = FileMeta::new("Backup".into(), None, Some(path), false).tile();
+            assert_eq!(tile.kind, TileKind::Archive);
+            assert_eq!(tile.badge, badge);
+        }
+        let folder = FileMeta::new("Backup.zip".into(), None, Some("Backup.zip"), true);
+        assert_eq!(folder.tile().kind, TileKind::Folder);
     }
 
     #[test]

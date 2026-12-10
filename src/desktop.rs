@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::os::windows::fs::FileTypeExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IServiceProvider,
 };
-use windows::Win32::System::SystemServices::SFGAO_FOLDER;
+use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -272,12 +273,15 @@ fn read_desktop() -> Result<Vec<Entry>> {
             let identity = path
                 .clone()
                 .or_else(|| shell_name(&id, SIGDN_DESKTOPABSOLUTEPARSING).ok());
-            let folder = path
-                .as_deref()
-                .is_some_and(|path| std::path::Path::new(path).extension().is_some())
-                && SHCreateItemFromIDList::<IShellItem>(id.as_ptr())
-                    .and_then(|item| item.GetAttributes(SFGAO_FOLDER))
-                    .map_or(true, |attributes| attributes.contains(SFGAO_FOLDER));
+            let folder = path.as_deref().is_some_and(|path| {
+                filesystem_directory(path).unwrap_or_else(|| {
+                    SHCreateItemFromIDList::<IShellItem>(id.as_ptr())
+                        .and_then(|item| item.GetAttributes(SFGAO_FOLDER | SFGAO_STREAM))
+                        .is_ok_and(|attributes| {
+                            attributes.contains(SFGAO_FOLDER) && !attributes.contains(SFGAO_STREAM)
+                        })
+                })
+            });
             entries.push(Entry {
                 meta: FileMeta::new(display_name, identity, path.as_deref(), folder),
                 id,
@@ -285,6 +289,11 @@ fn read_desktop() -> Result<Vec<Entry>> {
         }
         Ok(entries)
     }
+}
+
+fn filesystem_directory(path: &str) -> Option<bool> {
+    let kind = std::fs::symlink_metadata(path).ok()?.file_type();
+    Some(kind.is_dir() || kind.is_symlink_dir())
 }
 
 fn shell_name(id: &Pidl, format: SIGDN) -> Result<String> {
@@ -411,6 +420,38 @@ fn read_icon(id: &Pidl, edge: i32) -> Option<IconPixels> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn filesystem_metadata_distinguishes_folders_from_archives() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rust-space-file-kinds-{nonce}"));
+        fs::create_dir(&root).unwrap();
+        let plain_folder = root.join("Projects");
+        let dotted_folder = root.join("Saved.zip");
+        let archive = root.join("Backup.ZIP");
+        fs::create_dir(&plain_folder).unwrap();
+        fs::create_dir(&dotted_folder).unwrap();
+        fs::File::create(&archive).unwrap();
+
+        let plain_kind = super::filesystem_directory(plain_folder.to_str().unwrap());
+        let dotted_kind = super::filesystem_directory(dotted_folder.to_str().unwrap());
+        let archive_kind = super::filesystem_directory(archive.to_str().unwrap());
+
+        fs::remove_file(&archive).unwrap();
+        fs::remove_dir(&dotted_folder).unwrap();
+        fs::remove_dir(&plain_folder).unwrap();
+        fs::remove_dir(&root).unwrap();
+
+        assert_eq!(plain_kind, Some(true));
+        assert_eq!(dotted_kind, Some(true));
+        assert_eq!(archive_kind, Some(false));
+    }
+
     #[test]
     fn stale_generations_cannot_open_a_different_item_at_the_same_index() {
         assert_eq!(super::current_entry(&["new.txt"], 2, 1, 0), None);
