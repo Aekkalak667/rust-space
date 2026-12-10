@@ -8,10 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Ghost Host Architecture & Ultra-Low-Resource Mode**:
+  - Single-binary dual-mode architecture: pure Win32 `--background` Ghost Host (~0.44 MB working set / ~2.0 MB private RAM, 0 MB GPU, 0% idle CPU) manages system tray, global hotkey, desktop-icon hiding, and `WM_SETTINGCHANGE` wallpaper notifications, spawning `--panel` on demand over Win32 IPC.
+  - Auto-hibernating `--panel` trims working set and clears wallpaper/rendered tiles on hide, exiting cleanly after 90 seconds of inactivity (respecting active dialogs, drag/menu/file-op/update blockers) while the Ghost Host remains instantly responsive.
 - **Daily GitHub Update Notification & One-Click SHA-256 Verified MSI Updater**:
   - Native Windows WinHTTP (TLS 1.2+) update checker with manual per-hop redirect validation against trusted GitHub hosts and zero new Rust crate dependencies.
   - Checks GitHub Releases at most once every 24 hours when the panel is opened (zero network activity while hidden in tray), with an in-panel update banner (**Update now**, **Notes**, dismiss) and **Settings → General → Updates** controls (daily auto-check toggle, manual **Check now**, **Update to v...**, and **Release notes**).
   - Streaming Windows CNG SHA-256 verification against the release `.sha256` sidecar into an atomic temporary file before restoring Windows desktop icons, launching `msiexec.exe /i`, and exiting cleanly.
+
+### Changed
+- Switched Slint to `renderer-software` only (removing `renderer-femtovg` and `opengl32.dll` dependency), dropped unused `image` `bmp` decoder, enabled `opt-level = "s"` + full LTO, loaded the tray icon directly from PE resource #1, removed 6-second wallpaper polling in favor of `WM_SETTINGCHANGE(SPI_SETDESKWALLPAPER)`, and polished Slint clipping/shadow/scroll-thumb animations—shrinking `rust-space.exe` from 17.24 MiB to 12.79 MiB and `RustSpace-x64.msi` from 7.65 MiB to 6.42 MiB.
 
 ## [0.2.0] - 2026-12-10
 

@@ -512,7 +512,7 @@ export component Panel inherits Window {
             border-color: root.palette.ink.transparentize(0.90);
             background: root.palette.panel;
             drop-shadow-color: root.palette.shadow;
-            drop-shadow-blur: 24px;
+            drop-shadow-blur: 16px;
             drop-shadow-offset-y: 7px;
             opacity: root.expanded ? 1 : 0;
             animate opacity { duration: root.animations ? 165ms : 0ms; easing: ease-out; }
@@ -611,7 +611,7 @@ export component Panel inherits Window {
 
             Rectangle {
                 x: 12px; y: 80px; width: root.sidebar-width; height: max(1px, parent.height - 92px);
-                background: root.palette.sidebar; border-radius: 16px; clip: true;
+                background: root.palette.sidebar; border-radius: 16px;
 
                 if !root.compact : Text {
                     x: 19px; y: 20px; width: max(1px, parent.width - 57px); height: 31px;
@@ -1009,7 +1009,7 @@ export component Panel inherits Window {
             }
             ScrollThumb {
                 x: parent.width - 33px; y: scroller.y; height: scroller.height;
-                palette: root.palette; content-height: scroller.content-height; visible-height: scroller.height;
+                palette: root.palette; motion: root.animations; content-height: scroller.content-height; visible-height: scroller.height;
                 content-y <=> scroller.content-y;
             }
 

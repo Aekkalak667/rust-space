@@ -560,7 +560,7 @@ export component SettingsSheet inherits Rectangle {
 
     ScrollThumb {
         x: parent.width - 18px; y: content.y; height: content.height;
-        palette: root.palette; visible-height: content.height; content-height: content.content-height;
+        palette: root.palette; motion: root.animations; visible-height: content.height; content-height: content.content-height;
         content-y <=> content.content-y;
     }
     Text {

@@ -14,11 +14,12 @@ mod wallpaper;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, VecDeque},
+    ffi::OsStr,
     ops::Range,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{Arc, mpsc::Sender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use slint::{
@@ -43,6 +44,116 @@ const GLYPHS: [&str; 36] = [
 const MAX_ICON_CACHE: usize = 12 * 1024 * 1024;
 const MAX_ICON_COUNT: usize = 256;
 const ICON_DEBOUNCE_MS: u64 = 60;
+const HIBERNATE_DELAY: Duration = Duration::from_secs(90);
+const HIBERNATE_RETRY_DELAY: Duration = Duration::from_secs(30);
+const BLUR_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InitialAction {
+    Show,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LaunchMode {
+    Host {
+        initial_show: bool,
+    },
+    Panel {
+        host_hwnd: isize,
+        initial_action: InitialAction,
+    },
+}
+
+fn parse_launch_mode<I, S>(args: I) -> LaunchMode
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut is_panel = false;
+    let mut background = false;
+    let mut host_hwnd = None;
+    let mut initial_action = InitialAction::Show;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let Some(text) = arg.as_ref().to_str() else {
+            continue;
+        };
+        match text {
+            "--panel" => is_panel = true,
+            "--background" => background = true,
+            "--host-hwnd" => {
+                if let Some(value) = iter.next()
+                    && let Some(raw) = value.as_ref().to_str()
+                    && let Ok(parsed) = raw.parse::<isize>()
+                    && parsed != 0
+                {
+                    host_hwnd = Some(parsed);
+                }
+            }
+            "--initial-action" => {
+                if let Some(value) = iter.next()
+                    && let Some(raw) = value.as_ref().to_str()
+                {
+                    initial_action = match raw {
+                        "settings" => InitialAction::Settings,
+                        _ => InitialAction::Show,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    if is_panel && let Some(host_hwnd) = host_hwnd {
+        LaunchMode::Panel {
+            host_hwnd,
+            initial_action,
+        }
+    } else {
+        LaunchMode::Host {
+            initial_show: !background,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct HibernateCheck {
+    expanded: bool,
+    dialog_open: bool,
+    picker_open: bool,
+    native_menu_open: bool,
+    drag_active: bool,
+    update_checking: bool,
+    update_downloading: bool,
+    wallpaper_busy: bool,
+    opening: bool,
+    mutating: bool,
+}
+
+impl HibernateCheck {
+    fn can_hibernate(self) -> bool {
+        !(self.expanded
+            || self.dialog_open
+            || self.picker_open
+            || self.native_menu_open
+            || self.drag_active
+            || self.update_checking
+            || self.update_downloading
+            || self.wallpaper_busy
+            || self.opening
+            || self.mutating)
+    }
+}
+
+fn should_ignore_toggle_after_blur(
+    last_blur_hide: Option<Instant>,
+    now: Instant,
+    expanded: bool,
+) -> bool {
+    !expanded
+        && last_blur_hide
+            .is_some_and(|at| now.saturating_duration_since(at) <= BLUR_TOGGLE_DEBOUNCE)
+}
 
 thread_local! {
     static APPLICATION: RefCell<Weak<Application>> = const { RefCell::new(Weak::new()) };
@@ -188,9 +299,12 @@ struct Application {
     watcher: RefCell<Option<native::DesktopWatcher>>,
     wallpaper: Sender<wallpaper::Request>,
     wallpaper_state: RefCell<WallpaperState>,
-    wallpaper_timer: Timer,
+    host_hwnd: isize,
+    ipc: native::PanelIpc,
+    hibernate_timer: Timer,
     icon_debounce_timer: Timer,
     message_timer: Timer,
+    last_blur_hide: Cell<Option<Instant>>,
     viewport_pending: Cell<bool>,
     picker_open: Cell<bool>,
     native_menu_open: Cell<bool>,
@@ -359,17 +473,16 @@ fn clear_evicted_entries(
 }
 
 impl Application {
-    fn new(panel: Panel, shell: ShellSender, wallpaper: Sender<wallpaper::Request>) -> Rc<Self> {
+    fn new(
+        panel: Panel,
+        shell: ShellSender,
+        wallpaper: Sender<wallpaper::Request>,
+        host_hwnd: isize,
+        ipc: native::PanelIpc,
+    ) -> Rc<Self> {
         let preferences_path = Preferences::path();
         let mut preferences = Preferences::load(preferences_path.as_deref());
         preferences.start_with_windows = native::start_with_windows_enabled();
-        let installer_hide_applied =
-            if let Some(hide_desktop_icons) = native::consume_installer_hide_desktop_icons() {
-                preferences.hide_desktop_icons = hide_desktop_icons;
-                true
-            } else {
-                false
-            };
         preferences.reduced_icons = preferences
             .reduced_icons
             .iter()
@@ -400,9 +513,12 @@ impl Application {
             categories_model,
             targets_model,
             wallpaper_state: RefCell::default(),
-            wallpaper_timer: Timer::default(),
+            host_hwnd,
+            ipc,
+            hibernate_timer: Timer::default(),
             icon_debounce_timer: Timer::default(),
             message_timer: Timer::default(),
+            last_blur_hide: Cell::new(None),
             viewport_pending: Cell::new(false),
             picker_open: Cell::new(false),
             native_menu_open: Cell::new(false),
@@ -418,9 +534,6 @@ impl Application {
             update_downloading: Cell::new(false),
         });
         APPLICATION.with_borrow_mut(|current| *current = Rc::downgrade(&app));
-        if installer_hide_applied {
-            app.save_preferences();
-        }
         app.apply_preferences();
         app.sync_categories();
         app.sync_imported_wallpapers();
@@ -765,7 +878,7 @@ impl Application {
         };
         let hotkey_changed = shortcut != previous_hotkey;
         if hotkey_changed {
-            if !native::replace_hotkey(hotkey) {
+            if !self.ipc.request_hotkey_change(self.host_hwnd, hotkey) {
                 self.panel.set_dialog_status("".into());
                 self.panel.set_dialog_error(
                     if draft.english {
@@ -784,7 +897,7 @@ impl Application {
         {
             eprintln!("Rust Space startup: {error}");
             if hotkey_changed && let Some(previous) = Hotkey::parse(&previous_hotkey) {
-                let _ = native::replace_hotkey(previous);
+                let _ = self.ipc.request_hotkey_change(self.host_hwnd, previous);
             }
             self.panel.set_dialog_status("".into());
             self.panel.set_dialog_error(
@@ -798,21 +911,12 @@ impl Application {
             return;
         }
         let size = WindowSize::from_index(draft.size);
-        let (
-            resized,
-            icon_style_changed,
-            prefer_shell_changed,
-            english_changed,
-            hide_desktop_icons_changed,
-        ) = {
+        let (resized, icon_style_changed, prefer_shell_changed) = {
             let mut preferences = self.preferences.borrow_mut();
             let resized = preferences.size != size;
             let icon_style = draft.icon_style.clamp(0, 2);
             let icon_style_changed = preferences.icon_style != icon_style;
             let prefer_shell_changed = (preferences.icon_style == 1) != (icon_style == 1);
-            let english_changed = preferences.english != draft.english;
-            let hide_desktop_icons_changed =
-                preferences.hide_desktop_icons != draft.hide_desktop_icons;
             preferences.theme = Theme::from_index(draft.theme);
             preferences.size = size;
             preferences.english = draft.english;
@@ -827,24 +931,12 @@ impl Application {
             preferences.text_scale = draft.text_scale.clamp(0, 2);
             preferences.icon_style = icon_style;
             preferences.artwork = artwork;
-            (
-                resized,
-                icon_style_changed,
-                prefer_shell_changed,
-                english_changed,
-                hide_desktop_icons_changed,
-            )
+            (resized, icon_style_changed, prefer_shell_changed)
         };
-        if english_changed {
-            native::set_tray_language(draft.english);
-        }
-        if hide_desktop_icons_changed {
-            let _ = native::set_windows_desktop_icons_hidden(draft.hide_desktop_icons);
-            native::set_tray_desktop_icons_hidden(draft.hide_desktop_icons);
-        }
         self.apply_preferences();
         self.sync_categories();
         self.save_preferences();
+        self.ipc.notify_prefs_updated(self.host_hwnd);
         self.panel.invoke_close_dialog();
         if resized {
             native::present(
@@ -868,7 +960,7 @@ impl Application {
         if icon_style_changed {
             self.render_viewport(true, false);
         }
-        self.update_wallpaper_timer();
+        self.sync_wallpaper();
     }
 
     fn paint_theme(&self, theme: Theme) {
@@ -1039,7 +1131,7 @@ impl Application {
             if self.panel.get_dialog() == 1 {
                 self.panel.invoke_select_imported_wallpaper(-1);
             }
-            self.update_wallpaper_timer();
+            self.sync_wallpaper();
         }
     }
 
@@ -1156,7 +1248,7 @@ impl Application {
             }
         }
         if applied {
-            self.update_wallpaper_timer();
+            self.sync_wallpaper();
         }
     }
 
@@ -1168,8 +1260,7 @@ impl Application {
         }
     }
 
-    fn update_wallpaper_timer(&self) {
-        self.wallpaper_timer.stop();
+    fn sync_wallpaper(&self) {
         if !self.session.borrow().visibility.expanded {
             return;
         }
@@ -1183,11 +1274,20 @@ impl Application {
             self.clear_wallpaper_resources();
             self.paint_theme(theme);
         }
-        if artwork < 0 && theme == Theme::Glass {
-            self.wallpaper_timer
-                .start(TimerMode::Repeated, Duration::from_secs(6), || {
-                    with_app(Self::request_wallpaper);
-                });
+    }
+
+    fn wallpaper_changed(&self) {
+        if !self.session.borrow().visibility.expanded {
+            return;
+        }
+        let (artwork, theme) = {
+            let preferences = self.preferences.borrow();
+            (preferences.artwork, preferences.theme)
+        };
+        let previewing_glass = self.panel.get_dialog() == 1
+            && Theme::from_index(self.previewed_theme.get()) == Theme::Glass;
+        if artwork < 0 && (theme == Theme::Glass || previewing_glass) {
+            self.request_wallpaper();
         }
     }
 
@@ -1229,6 +1329,8 @@ impl Application {
     }
 
     fn show(&self) {
+        self.hibernate_timer.stop();
+        self.last_blur_hide.set(None);
         let was_open = {
             let mut session = self.session.borrow_mut();
             let previous = session.visibility.expanded;
@@ -1259,7 +1361,7 @@ impl Application {
                 return;
             }
             if !self.focus_hook_attached.replace(true) {
-                native::attach_focus_loss_hook(self.panel.window());
+                native::attach_panel_hooks(self.panel.window(), panel_event);
             }
             self.panel.set_query("".into());
             self.refresh();
@@ -1281,7 +1383,7 @@ impl Application {
                 });
             });
         }
-        self.update_wallpaper_timer();
+        self.sync_wallpaper();
         self.maybe_auto_check_updates();
     }
 
@@ -1423,6 +1525,7 @@ impl Application {
         self.panel.set_update_busy(false);
         match result {
             Ok(msi_path) => {
+                let _ = self.ipc.prepare_upgrade(self.host_hwnd);
                 native::restore_windows_desktop_icons_if_hidden_by_app();
                 match updater::launch_msi_upgrade(&msi_path) {
                     Ok(()) => {
@@ -1430,9 +1533,6 @@ impl Application {
                     }
                     Err(error) => {
                         eprintln!("Rust Space launch MSI upgrade: {error}");
-                        if self.preferences.borrow().hide_desktop_icons {
-                            let _ = native::set_windows_desktop_icons_hidden(true);
-                        }
                         let message = self.local(
                             "เปิดโปรแกรมติดตั้งอัปเดตไม่สำเร็จ",
                             "Could not launch the update installer.",
@@ -1484,7 +1584,6 @@ impl Application {
             session.visibility.close()
         };
         let Some(token) = pending else { return };
-        self.wallpaper_timer.stop();
         self.icon_debounce_timer.stop();
         let _ = self.shell.send(Command::PauseIcons);
         if self.panel.get_dialog() != 0 {
@@ -1507,6 +1606,48 @@ impl Application {
             let _ = self.panel.hide();
             self.clear_wallpaper_resources();
             self.panel.set_imported_preview(Image::default());
+            {
+                let mut session = self.session.borrow_mut();
+                session.rendered = 0..0;
+            }
+            self.panel.set_tile_start(0);
+            self.rendered_tiles.set_vec(Vec::new());
+            native::trim_working_set();
+            self.schedule_hibernation(HIBERNATE_DELAY);
+        }
+    }
+
+    fn schedule_hibernation(&self, delay: Duration) {
+        self.hibernate_timer
+            .start(TimerMode::SingleShot, delay, || {
+                with_app(Self::maybe_hibernate);
+            });
+    }
+
+    fn maybe_hibernate(&self) {
+        if !native::PanelIpc::is_host_alive(self.host_hwnd) {
+            let _ = slint::quit_event_loop();
+            return;
+        }
+        let session = self.session.borrow();
+        let expanded = session.visibility.expanded;
+        let check = HibernateCheck {
+            expanded,
+            dialog_open: self.panel.get_dialog() != 0,
+            picker_open: self.picker_open.get(),
+            native_menu_open: self.native_menu_open.get(),
+            drag_active: self.drag_active.get(),
+            update_checking: self.update_checking.get(),
+            update_downloading: self.update_downloading.get(),
+            wallpaper_busy: self.panel.get_wallpaper_busy(),
+            opening: session.opening.is_some(),
+            mutating: session.mutating.is_some(),
+        };
+        drop(session);
+        if check.can_hibernate() {
+            let _ = slint::quit_event_loop();
+        } else if !expanded {
+            self.schedule_hibernation(HIBERNATE_RETRY_DELAY);
         }
     }
 
@@ -2342,16 +2483,9 @@ impl Application {
         }
     }
 
-    fn toggle_desktop_icons(&self) {
-        let next = {
-            let mut preferences = self.preferences.borrow_mut();
-            preferences.hide_desktop_icons = !preferences.hide_desktop_icons;
-            preferences.hide_desktop_icons
-        };
-        let _ = native::set_windows_desktop_icons_hidden(next);
-        native::set_tray_desktop_icons_hidden(next);
-        self.panel.set_hide_desktop_icons(next);
-        self.save_preferences();
+    fn sync_desktop_icons(&self, hidden: bool) {
+        self.preferences.borrow_mut().hide_desktop_icons = hidden;
+        self.panel.set_hide_desktop_icons(hidden);
     }
 
     fn empty_action(&self, action: &str) {
@@ -3450,17 +3584,23 @@ fn with_app(operation: impl FnOnce(&Application)) {
     });
 }
 
-fn native_event(event: native::Event) {
+fn panel_event(event: native::PanelEvent) {
     let _ = slint::invoke_from_event_loop(move || {
         with_app(|app| match event {
-            native::Event::Toggle => app.toggle(),
-            native::Event::Show => app.show(),
-            native::Event::TaskbarCreated => {
-                if app.session.borrow().visibility.expanded {
-                    app.refresh();
+            native::PanelEvent::Toggle => {
+                let expanded = app.session.borrow().visibility.expanded;
+                if should_ignore_toggle_after_blur(
+                    app.last_blur_hide.get(),
+                    Instant::now(),
+                    expanded,
+                ) {
+                    app.last_blur_hide.set(None);
+                    return;
                 }
+                app.toggle();
             }
-            native::Event::Deactivated => {
+            native::PanelEvent::Show => app.show(),
+            native::PanelEvent::Deactivated => {
                 let session = app.session.borrow();
                 let should_hide = app.preferences.borrow().auto_hide_on_blur
                     && app.panel.get_dialog() == 0
@@ -3471,29 +3611,37 @@ fn native_event(event: native::Event) {
                     && session.mutating.is_none();
                 drop(session);
                 if should_hide {
+                    app.last_blur_hide.set(Some(Instant::now()));
                     app.hide();
                 }
             }
-            native::Event::OpenSettings => {
+            native::PanelEvent::OpenSettings => {
                 app.show();
                 app.panel.invoke_open_settings();
             }
-            native::Event::Refresh => app.refresh(),
-            native::Event::ToggleDesktopIcons => app.toggle_desktop_icons(),
-            native::Event::FilesDropped(paths) => app.files_dropped(paths),
-            native::Event::Quit => {
+            native::PanelEvent::Refresh => {
+                if app.session.borrow().visibility.expanded {
+                    app.refresh();
+                }
+            }
+            native::PanelEvent::SyncDesktopIcons(hidden) => app.sync_desktop_icons(hidden),
+            native::PanelEvent::WallpaperChanged => app.wallpaper_changed(),
+            native::PanelEvent::FilesDropped(paths) => app.files_dropped(paths),
+            native::PanelEvent::Quit => {
                 let _ = slint::quit_event_loop();
             }
         });
     });
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    native::harden_dll_search();
-    native::setup_dpi();
-    let Some(_instance) = native::Instance::acquire()? else {
+fn run_panel(
+    host_hwnd: isize,
+    initial_action: InitialAction,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !native::PanelIpc::is_host_alive(host_hwnd) {
         return Ok(());
-    };
+    }
+    let ipc = native::PanelIpc::create(panel_event)?;
     let panel = Panel::new()?;
     let shell = desktop::start(|event| {
         let _ = slint::invoke_from_event_loop(move || with_app(|app| app.desktop_event(event)));
@@ -3503,25 +3651,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             with_app(|app| app.wallpaper_event(generation, appearance))
         });
     })?;
-    let app = Application::new(panel, shell, wallpaper);
+    let app = Application::new(panel, shell, wallpaper, host_hwnd, ipc);
     let shortcut = Hotkey::parse(&app.preferences.borrow().hotkey).unwrap_or_default();
     app.preferences.borrow_mut().hotkey = shortcut.to_string();
     app.panel.set_shortcut(shortcut.to_string().into());
-    let host = native::Host::create(native_event, shortcut)?;
-    native::set_tray_language(app.preferences.borrow().english);
-    let hide_desktop_icons = app.preferences.borrow().hide_desktop_icons;
-    if hide_desktop_icons {
-        let _ = native::set_windows_desktop_icons_hidden(true);
-    } else {
-        native::restore_windows_desktop_icons_if_hidden_by_app();
-    }
-    native::set_tray_desktop_icons_hidden(hide_desktop_icons);
-    app.panel.set_hotkey_available(host.hotkey_available);
-    if !std::env::args_os().skip(1).any(|arg| arg == "--background") {
-        Timer::single_shot(Duration::ZERO, || with_app(Application::show));
-    }
+    let hotkey_available = app.ipc.notify_ready(host_hwnd);
+    app.panel.set_hotkey_available(hotkey_available);
+    Timer::single_shot(Duration::ZERO, move || {
+        with_app(|app| match initial_action {
+            InitialAction::Show => app.show(),
+            InitialAction::Settings => {
+                app.show();
+                app.panel.invoke_open_settings();
+            }
+        });
+    });
     slint::run_event_loop_until_quit()?;
     Ok(())
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    native::harden_dll_search();
+    native::setup_dpi();
+    match parse_launch_mode(std::env::args_os().skip(1)) {
+        LaunchMode::Host { initial_show } => {
+            native::run_ghost_host(initial_show)?;
+            Ok(())
+        }
+        LaunchMode::Panel {
+            host_hwnd,
+            initial_action,
+        } => run_panel(host_hwnd, initial_action),
+    }
 }
 
 fn main() {
@@ -3679,5 +3840,145 @@ mod tests {
                 PathBuf::from(r"C:\Users\Alice\Desktop\SubFolder\nested.txt"),
             ]
         );
+    }
+
+    #[test]
+    fn parse_launch_mode_handles_host_background_and_panel_flags() {
+        assert_eq!(
+            parse_launch_mode(Vec::<&str>::new()),
+            LaunchMode::Host { initial_show: true }
+        );
+        assert_eq!(
+            parse_launch_mode(["--background"]),
+            LaunchMode::Host {
+                initial_show: false
+            }
+        );
+        assert_eq!(
+            parse_launch_mode(["--panel", "--host-hwnd", "4242"]),
+            LaunchMode::Panel {
+                host_hwnd: 4242,
+                initial_action: InitialAction::Show,
+            }
+        );
+        assert_eq!(
+            parse_launch_mode([
+                "--panel",
+                "--host-hwnd",
+                "987654",
+                "--initial-action",
+                "settings",
+            ]),
+            LaunchMode::Panel {
+                host_hwnd: 987654,
+                initial_action: InitialAction::Settings,
+            }
+        );
+        assert_eq!(
+            parse_launch_mode(["--panel", "--host-hwnd", "0"]),
+            LaunchMode::Host { initial_show: true }
+        );
+        assert_eq!(
+            parse_launch_mode(["--panel", "--host-hwnd", "not-a-number"]),
+            LaunchMode::Host { initial_show: true }
+        );
+        assert_eq!(
+            parse_launch_mode(["--panel"]),
+            LaunchMode::Host { initial_show: true }
+        );
+    }
+
+    #[test]
+    fn hibernate_check_blocks_on_every_active_condition() {
+        let idle = HibernateCheck::default();
+        assert!(idle.can_hibernate());
+        assert!(
+            !HibernateCheck {
+                expanded: true,
+                ..idle
+            }
+            .can_hibernate()
+        );
+        assert!(
+            !HibernateCheck {
+                dialog_open: true,
+                ..idle
+            }
+            .can_hibernate()
+        );
+        assert!(
+            !HibernateCheck {
+                picker_open: true,
+                ..idle
+            }
+            .can_hibernate()
+        );
+        assert!(
+            !HibernateCheck {
+                native_menu_open: true,
+                ..idle
+            }
+            .can_hibernate()
+        );
+        assert!(
+            !HibernateCheck {
+                drag_active: true,
+                ..idle
+            }
+            .can_hibernate()
+        );
+        assert!(
+            !HibernateCheck {
+                update_checking: true,
+                ..idle
+            }
+            .can_hibernate()
+        );
+        assert!(
+            !HibernateCheck {
+                update_downloading: true,
+                ..idle
+            }
+            .can_hibernate()
+        );
+        assert!(
+            !HibernateCheck {
+                wallpaper_busy: true,
+                ..idle
+            }
+            .can_hibernate()
+        );
+        assert!(
+            !HibernateCheck {
+                opening: true,
+                ..idle
+            }
+            .can_hibernate()
+        );
+        assert!(
+            !HibernateCheck {
+                mutating: true,
+                ..idle
+            }
+            .can_hibernate()
+        );
+    }
+
+    #[test]
+    fn blur_toggle_debounce_suppresses_immediate_reshow_when_hidden() {
+        let now = Instant::now();
+        assert!(should_ignore_toggle_after_blur(Some(now), now, false));
+        assert!(should_ignore_toggle_after_blur(
+            Some(now),
+            now + Duration::from_millis(250),
+            false
+        ));
+        assert!(!should_ignore_toggle_after_blur(
+            Some(now),
+            now + Duration::from_millis(251),
+            false
+        ));
+        assert!(!should_ignore_toggle_after_blur(Some(now), now, true));
+        assert!(!should_ignore_toggle_after_blur(None, now, false));
     }
 }

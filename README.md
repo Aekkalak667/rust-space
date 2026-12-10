@@ -20,7 +20,7 @@
 
 **Rust Space** turns your cluttered Windows Desktop into a clean, keyboard-first workspace and launcher. Summoned instantly with `Ctrl+Alt+Space` (or from the system tray), it reads real files, folders, shortcuts, and system items directly from the Windows Desktop Shell and presents them in a fast, customizable centered panel—without moving or altering your files on disk.
 
-Built in native **Rust** with **Slint** and **Win32 Shell APIs**, Rust Space stays silent in the background (~0% idle CPU in tray mode) while offering full desktop replacement workflows: Explorer-compatible clipboard, bidirectional Drag & Drop, native Windows `IContextMenu`, picture thumbnail cards, smart categories, and safe automatic desktop-icon hiding.
+Built in native **Rust** with **Slint** and **Win32 Shell APIs**, Rust Space runs in **Ghost Mode** when idle in the system tray (~0.4–2 MB RAM, 0 MB GPU, ~0% CPU, with 90-second auto-hibernation of the UI process) while offering full desktop replacement workflows: Explorer-compatible clipboard, bidirectional Drag & Drop, native Windows `IContextMenu`, picture thumbnail cards, smart categories, and safe automatic desktop-icon hiding.
 
 ---
 
@@ -53,7 +53,8 @@ Built in native **Rust** with **Slint** and **Win32 Shell APIs**, Rust Space sta
 - Instant ranked search by filename or file extension, plus configurable sort ordering and quick category switching (`Ctrl+1`–`9`).
 
 ### Performance, Security & Updates
-- Native Rust + Slint release binary with static CRT (`+crt-static`) and ~0.00% idle CPU in `--background` tray mode (see [`docs/performance.md`](docs/performance.md)).
+- **Ultra-Low-Resource Ghost Mode**: Single-binary dual-mode architecture runs a pure Win32 `--background` host (~0.4–2 MB idle RAM, 0 MB GPU, 0% idle CPU, zero OpenGL dependency) and spawns the Slint software-rendered `--panel` on demand, auto-hibernating 90 seconds after hiding (see [`docs/performance.md`](docs/performance.md)).
+- Native Rust + Slint release binary with static CRT (`+crt-static`) and size-optimized LTO builds.
 - Per-user installation with no Administrator elevation required, zero telemetry, atomic preference writes, bounded file parsing, and verified SHA-256 installer artifacts.
 - **Daily GitHub Update Check & One-Click Verified MSI Updater**: Checks GitHub Releases at most once every 24 hours when the panel opens (zero background network traffic while hidden, configurable or manual in **Settings → General → Updates**). Downloads the MSI and `.sha256` sidecar over TLS 1.2+ WinHTTP (validating every redirect hop against trusted GitHub hosts), verifies SHA-256 via Windows CNG before launching the MSI upgrade, and safely restores desktop icons before exiting.
 

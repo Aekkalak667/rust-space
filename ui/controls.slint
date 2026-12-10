@@ -156,6 +156,7 @@ export component ChoiceRow inherits Rectangle {
 
 export component ScrollThumb inherits Rectangle {
     in property <Palette> palette;
+    in property <bool> motion: true;
     in property <length> content-height;
     in property <length> visible-height;
     in-out property <length> content-y;
@@ -173,7 +174,7 @@ export component ScrollThumb inherits Rectangle {
         background: hit.has-hover || hit.pressed
             ? root.palette.accent.transparentize(0.20)
             : root.palette.muted.transparentize(0.60);
-        animate background { duration: 120ms; easing: ease-out; }
+        animate background { duration: root.motion ? 120ms : 0ms; easing: ease-out; }
     }
     grip := Rectangle {
         width: 0px;

@@ -268,7 +268,7 @@ export component CategoryEditor inherits Rectangle {
 
     ScrollThumb {
         x: parent.width - 21px; y: form.y; height: form.height;
-        palette: root.palette; content-height: form.content-height; visible-height: form.height;
+        palette: root.palette; motion: root.motion; content-height: form.content-height; visible-height: form.height;
         content-y <=> form.content-y;
     }
     Text {
@@ -338,7 +338,7 @@ export component AssignSheet inherits Rectangle {
     }
     ScrollThumb {
         x: parent.width - 22px; y: list.y;
-        height: list.height; palette: root.palette;
+        height: list.height; palette: root.palette; motion: root.motion;
         content-height: list.content-height; visible-height: list.height;
         content-y <=> list.content-y;
     }

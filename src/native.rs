@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as StdOwnedHandle};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::ptr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,8 +11,8 @@ use std::time::{Duration, Instant};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
-    GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, WPARAM,
+    GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -25,14 +26,15 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    COPYDATASTRUCT, CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::Ole::RevokeDragDrop;
 use windows::Win32::System::Registry::{
@@ -41,16 +43,16 @@ use windows::Win32::System::Registry::{
     RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+    CreateEventW, CreateMutexW, GetCurrentProcess, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
-    WaitForMultipleObjects,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -67,9 +69,11 @@ use windows::core::{BOOL, Error, GUID, HRESULT, HSTRING, PCWSTR, PWSTR, Result, 
 use crate::{
     hotkey::Hotkey,
     panel_model::{Rect, panel_bounds},
+    preferences::Preferences,
 };
 
 const HOST_CLASS: PCWSTR = w!("RustSpaceWindowHost");
+const PANEL_CTRL_CLASS: PCWSTR = w!("RustSpacePanelCtrl");
 const INSTANCE_NAME: PCWSTR = w!("Local\\RustSpace.Instance");
 const REOPEN_MESSAGE_NAME: PCWSTR = w!("RustSpace.Reopen");
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -80,6 +84,17 @@ const HIDDEN_ICONS_MARKER_VALUE: PCWSTR = w!("DesktopIconsHiddenByApp");
 const PENDING_HIDE_DESKTOP_ICONS_VALUE: PCWSTR = w!("PendingHideDesktopIcons");
 const EXPLORER_TOGGLE_DESKTOP_ICONS: usize = 0x7402;
 const TRAY_MESSAGE: u32 = WM_APP + 1;
+const WM_PANEL_TOGGLE: u32 = WM_APP + 10;
+const WM_PANEL_SHOW: u32 = WM_APP + 11;
+const WM_PANEL_SETTINGS: u32 = WM_APP + 12;
+const WM_PANEL_REFRESH: u32 = WM_APP + 13;
+const WM_PANEL_SYNC_ICONS: u32 = WM_APP + 14;
+const WM_PANEL_WALLPAPER_CHANGED: u32 = WM_APP + 15;
+const WM_PANEL_QUIT: u32 = WM_APP + 16;
+const WM_HOST_PANEL_READY: u32 = WM_APP + 20;
+const WM_HOST_PREFS_UPDATED: u32 = WM_APP + 21;
+const WM_HOST_PREPARE_UPGRADE: u32 = WM_APP + 22;
+const COPYDATA_SET_HOTKEY: usize = 1;
 const TRAY_ID: u32 = 1;
 const FIRST_HOTKEY_ID: i32 = 1;
 const SECOND_HOTKEY_ID: i32 = 2;
@@ -91,33 +106,62 @@ const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 
 #[derive(Clone)]
-pub(crate) enum Event {
+pub(crate) enum PanelEvent {
     Toggle,
     Show,
-    TaskbarCreated,
-    Quit,
-    Deactivated,
     OpenSettings,
     Refresh,
-    ToggleDesktopIcons,
+    SyncDesktopIcons(bool),
+    WallpaperChanged,
+    Deactivated,
     FilesDropped(Vec<PathBuf>),
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PanelAction {
+    Toggle,
+    Show,
+    OpenSettings,
+    Refresh,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrayCommand {
+    Toggle,
+    Refresh,
+    OpenSettings,
+    ToggleDesktopIcons,
+    Quit,
+}
+
+struct ChildPanel {
+    process: Child,
+    pid: u32,
+    ctrl_hwnd: Option<HWND>,
+    spawned_at: Instant,
 }
 
 struct HostState {
     hwnd: HWND,
     icon: HICON,
+    owns_icon: bool,
     reopen_message: u32,
     taskbar_created: u32,
     tray_v4: bool,
     english: bool,
     hide_desktop_icons: bool,
     hotkey: Option<(i32, Hotkey)>,
-    send: fn(Event),
+    preferences_path: Option<PathBuf>,
+    child: Option<ChildPanel>,
+    pending_action: Option<PanelAction>,
+    upgrading: bool,
 }
 
 thread_local! {
     static HOST: RefCell<Option<HostState>> = const { RefCell::new(None) };
     static PANEL_HOOK: RefCell<Option<(HWND, WNDPROC)>> = const { RefCell::new(None) };
+    static PANEL_EVENT_SENDER: RefCell<Option<fn(PanelEvent)>> = const { RefCell::new(None) };
 }
 
 struct OwnedHandle(HANDLE);
@@ -198,13 +242,42 @@ pub(crate) fn harden_dll_search() {
     }
 }
 
+pub(crate) fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}
+
+fn encode_hotkey_payload(hotkey: Hotkey) -> [u32; 2] {
+    [hotkey.modifiers.0, u32::from(hotkey.key)]
+}
+
+fn decode_hotkey_payload(payload: [u32; 2]) -> Option<Hotkey> {
+    let key = u16::try_from(payload[1]).ok()?;
+    if payload[0] == 0 || key == 0 {
+        return None;
+    }
+    Some(Hotkey {
+        modifiers: HOT_KEY_MODIFIERS(payload[0]),
+        key,
+    })
+}
+
 pub(crate) struct Instance(HANDLE);
 
 impl Instance {
-    pub(crate) fn acquire() -> Result<Option<Self>> {
+    pub(crate) fn acquire(reopen_if_running: bool) -> Result<Option<Self>> {
         let mutex = Self(unsafe { CreateMutexW(None, false, INSTANCE_NAME)? });
         if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
             return Ok(Some(mutex));
+        }
+        if !reopen_if_running {
+            return Ok(None);
         }
         let reopen = reopen_message();
         // The first process may still be constructing its message window.
@@ -242,13 +315,17 @@ impl Drop for Instance {
     }
 }
 
-pub(crate) struct Host {
+struct Host {
     hwnd: HWND,
-    pub(crate) hotkey_available: bool,
 }
 
 impl Host {
-    pub(crate) fn create(send: fn(Event), shortcut: Hotkey) -> Result<Self> {
+    fn create(
+        shortcut: Hotkey,
+        english: bool,
+        hide_desktop_icons: bool,
+        preferences_path: Option<PathBuf>,
+    ) -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?.into();
             let class = WNDCLASSW {
@@ -280,7 +357,7 @@ impl Host {
                     return Err(error);
                 }
             };
-            let icon = match tray_icon() {
+            let (icon, owns_icon) = match tray_icon() {
                 Ok(icon) => icon,
                 Err(error) => {
                     let _ = DestroyWindow(hwnd);
@@ -293,20 +370,21 @@ impl Host {
                 *state = Some(HostState {
                     hwnd,
                     icon,
+                    owns_icon,
                     reopen_message: reopen_message(),
                     taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                     tray_v4: false,
-                    english: false,
-                    hide_desktop_icons: false,
+                    english,
+                    hide_desktop_icons,
                     hotkey,
-                    send,
+                    preferences_path,
+                    child: None,
+                    pending_action: None,
+                    upgrading: false,
                 });
             });
             install_tray_icon();
-            Ok(Self {
-                hwnd,
-                hotkey_available: hotkey.is_some(),
-            })
+            Ok(Self { hwnd })
         }
     }
 }
@@ -321,7 +399,9 @@ impl Drop for Host {
                 if let Some((id, _)) = state.hotkey {
                     let _ = UnregisterHotKey(Some(self.hwnd), id);
                 }
-                let _ = DestroyIcon(state.icon);
+                if state.owns_icon {
+                    let _ = DestroyIcon(state.icon);
+                }
             }
         }
         unsafe {
@@ -331,22 +411,6 @@ impl Drop for Host {
             }
         }
     }
-}
-
-pub(crate) fn set_tray_language(english: bool) {
-    HOST.with_borrow_mut(|state| {
-        if let Some(state) = state {
-            state.english = english;
-        }
-    });
-}
-
-pub(crate) fn set_tray_desktop_icons_hidden(hidden: bool) {
-    HOST.with_borrow_mut(|state| {
-        if let Some(state) = state {
-            state.hide_desktop_icons = hidden;
-        }
-    });
 }
 
 fn register_shortcut(hwnd: HWND, id: i32, shortcut: Hotkey) -> Option<(i32, Hotkey)> {
@@ -362,7 +426,7 @@ fn register_shortcut(hwnd: HWND, id: i32, shortcut: Hotkey) -> Option<(i32, Hotk
     }
 }
 
-pub(crate) fn replace_hotkey(shortcut: Hotkey) -> bool {
+fn replace_hotkey(shortcut: Hotkey) -> bool {
     let changed = HOST.with_borrow_mut(|state| {
         let Some(state) = state else { return false };
         if state.hotkey.is_some_and(|(_, current)| current == shortcut) {
@@ -389,39 +453,23 @@ pub(crate) fn replace_hotkey(shortcut: Hotkey) -> bool {
     changed
 }
 
-fn tray_icon() -> Result<HICON> {
-    const SIZE: usize = 32;
-    let source = image::load_from_memory(include_bytes!("../ui/assets/rust-space.png"))
-        .map_err(|error| Error::new(windows::Win32::Foundation::E_FAIL, error.to_string()))?;
-    let source = source
-        .resize_exact(
-            SIZE as u32,
-            SIZE as u32,
-            image::imageops::FilterType::Triangle,
-        )
-        .into_rgba8();
-    let mut mask = [0xff_u8; SIZE * SIZE / 8];
-    let mut pixels = [0_u8; SIZE * SIZE * 4];
-    for (x, y, pixel) in source.enumerate_pixels() {
-        let [red, green, blue, alpha] = pixel.0;
-        if alpha == 0 {
-            continue;
-        }
-        let (x, y) = (x as usize, y as usize);
-        let offset = (y * SIZE + x) * 4;
-        pixels[offset..offset + 4].copy_from_slice(&[blue, green, red, alpha]);
-        mask[y * (SIZE / 8) + x / 8] &= !(0x80 >> (x % 8));
-    }
+fn tray_icon() -> Result<(HICON, bool)> {
     unsafe {
-        CreateIcon(
-            None,
-            SIZE as i32,
-            SIZE as i32,
-            1,
-            32,
-            mask.as_ptr(),
-            pixels.as_ptr(),
-        )
+        if let Ok(instance) = GetModuleHandleW(None)
+            && let Ok(handle) = LoadImageW(
+                Some(instance.into()),
+                PCWSTR(ptr::without_provenance::<u16>(1)),
+                IMAGE_ICON,
+                32,
+                32,
+                LR_DEFAULTCOLOR,
+            )
+            && !handle.is_invalid()
+        {
+            return Ok((HICON(handle.0), true));
+        }
+        let fallback = LoadIconW(None, IDI_APPLICATION)?;
+        Ok((fallback, false))
     }
 }
 
@@ -473,7 +521,7 @@ fn tray_menu(
     hotkey_available: bool,
     english: bool,
     hide_desktop_icons: bool,
-) -> Option<Event> {
+) -> Option<TrayCommand> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let _ = AppendMenuW(
@@ -560,14 +608,375 @@ fn tray_menu(
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         match command.0 {
-            1 => Some(Event::Toggle),
-            2 => Some(Event::Quit),
-            3 => Some(Event::Refresh),
-            4 => Some(Event::OpenSettings),
-            5 => Some(Event::ToggleDesktopIcons),
+            1 => Some(TrayCommand::Toggle),
+            2 => Some(TrayCommand::Quit),
+            3 => Some(TrayCommand::Refresh),
+            4 => Some(TrayCommand::OpenSettings),
+            5 => Some(TrayCommand::ToggleDesktopIcons),
             _ => None,
         }
     }
+}
+
+fn live_panel_target_in(state: &mut HostState) -> Option<(HWND, u32)> {
+    let exited = state
+        .child
+        .as_mut()
+        .is_some_and(|child| matches!(child.process.try_wait(), Ok(Some(_))));
+    if exited {
+        state.child = None;
+        state.pending_action = None;
+        return None;
+    }
+    let child = state.child.as_ref()?;
+    let hwnd = child.ctrl_hwnd?;
+    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        Some((hwnd, child.pid))
+    } else {
+        None
+    }
+}
+
+fn is_authorized_panel_window(hwnd: HWND, expected_pid: Option<u32>) -> bool {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return false;
+    }
+    if let Some(expected) = expected_pid
+        && pid != expected
+    {
+        return false;
+    }
+    let tracked_pid = HOST.with_borrow(|state| {
+        state
+            .as_ref()
+            .and_then(|s| s.child.as_ref().map(|child| child.pid))
+    });
+    if tracked_pid == Some(pid) {
+        return true;
+    }
+    process_matches_current_exe(pid)
+}
+
+fn panel_action_message(action: PanelAction) -> u32 {
+    match action {
+        PanelAction::Toggle => WM_PANEL_TOGGLE,
+        PanelAction::Show => WM_PANEL_SHOW,
+        PanelAction::OpenSettings => WM_PANEL_SETTINGS,
+        PanelAction::Refresh => WM_PANEL_REFRESH,
+    }
+}
+
+fn spawn_panel_child(host_hwnd: HWND, action: PanelAction) {
+    let initial = match action {
+        PanelAction::OpenSettings => "settings",
+        PanelAction::Toggle | PanelAction::Show | PanelAction::Refresh => "show",
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(process) = Command::new(exe)
+        .arg("--panel")
+        .arg("--host-hwnd")
+        .arg((host_hwnd.0 as isize).to_string())
+        .arg("--initial-action")
+        .arg(initial)
+        .spawn()
+    else {
+        return;
+    };
+    let pid = process.id();
+    unsafe {
+        let _ = AllowSetForegroundWindow(pid);
+    }
+    HOST.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.child = Some(ChildPanel {
+                process,
+                pid,
+                ctrl_hwnd: None,
+                spawned_at: Instant::now(),
+            });
+            state.pending_action = None;
+        }
+    });
+}
+
+fn dispatch_panel_action(action: PanelAction) {
+    enum Step {
+        Forward(HWND, u32, HWND),
+        Spawn(HWND),
+        Wait,
+    }
+    let step = HOST.with_borrow_mut(|state| {
+        let Some(state) = state else {
+            return Step::Wait;
+        };
+        if let Some((ctrl_hwnd, pid)) = live_panel_target_in(state) {
+            return Step::Forward(ctrl_hwnd, pid, state.hwnd);
+        }
+        if let Some(child) = state.child.as_ref() {
+            match action {
+                PanelAction::OpenSettings => {
+                    state.pending_action = Some(PanelAction::OpenSettings);
+                }
+                PanelAction::Toggle if child.spawned_at.elapsed() >= Duration::from_millis(400) => {
+                    state.pending_action = Some(PanelAction::Toggle);
+                }
+                _ => {}
+            }
+            return Step::Wait;
+        }
+        if action == PanelAction::Refresh {
+            return Step::Wait;
+        }
+        Step::Spawn(state.hwnd)
+    });
+    match step {
+        Step::Forward(ctrl_hwnd, pid, host_hwnd) => {
+            let posted = unsafe {
+                if action != PanelAction::Refresh {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                PostMessageW(
+                    Some(ctrl_hwnd),
+                    panel_action_message(action),
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+                .is_ok()
+            };
+            if !posted {
+                HOST.with_borrow_mut(|state| {
+                    if let Some(state) = state {
+                        state.child = None;
+                        state.pending_action = None;
+                    }
+                });
+                if action != PanelAction::Refresh {
+                    spawn_panel_child(host_hwnd, action);
+                }
+            }
+        }
+        Step::Spawn(host_hwnd) => spawn_panel_child(host_hwnd, action),
+        Step::Wait => {}
+    }
+}
+
+fn post_to_live_panel(message: u32, wparam: WPARAM) {
+    let target = HOST.with_borrow_mut(|state| state.as_mut().and_then(live_panel_target_in));
+    if let Some((ctrl_hwnd, _)) = target {
+        unsafe {
+            let _ = PostMessageW(Some(ctrl_hwnd), message, wparam, LPARAM(0));
+        }
+    }
+}
+
+fn toggle_host_desktop_icons() {
+    let preferences_path =
+        HOST.with_borrow(|state| state.as_ref().and_then(|s| s.preferences_path.clone()));
+    let mut preferences = Preferences::load(preferences_path.as_deref());
+    let next = !preferences.hide_desktop_icons;
+    preferences.hide_desktop_icons = next;
+    let _ = set_windows_desktop_icons_hidden(next);
+    if let Some(path) = preferences_path.as_deref()
+        && let Err(error) = preferences.save(path)
+    {
+        eprintln!("Rust Space preferences: {error}");
+    }
+    HOST.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.hide_desktop_icons = next;
+        }
+    });
+    post_to_live_panel(WM_PANEL_SYNC_ICONS, WPARAM(usize::from(next)));
+}
+
+fn reload_host_preferences() {
+    let preferences_path =
+        HOST.with_borrow(|state| state.as_ref().and_then(|s| s.preferences_path.clone()));
+    let preferences = Preferences::load(preferences_path.as_deref());
+    let prev_hide = HOST.with_borrow_mut(|state| {
+        let Some(state) = state else {
+            return None;
+        };
+        let previous = state.hide_desktop_icons;
+        state.english = preferences.english;
+        state.hide_desktop_icons = preferences.hide_desktop_icons;
+        Some(previous)
+    });
+    if prev_hide != Some(preferences.hide_desktop_icons) {
+        if preferences.hide_desktop_icons {
+            let _ = set_windows_desktop_icons_hidden(true);
+        } else {
+            restore_windows_desktop_icons_if_hidden_by_app();
+        }
+    }
+}
+
+fn begin_host_shutdown(upgrading: bool) {
+    let panel_to_quit = HOST.with_borrow_mut(|state| {
+        let Some(state) = state else {
+            return None;
+        };
+        state.upgrading = state.upgrading || upgrading;
+        if upgrading {
+            unsafe {
+                let _ = KillTimer(Some(state.hwnd), TRAY_RETRY_TIMER);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &notification(state));
+                if let Some((id, _)) = state.hotkey.take() {
+                    let _ = UnregisterHotKey(Some(state.hwnd), id);
+                }
+            }
+            None
+        } else {
+            live_panel_target_in(state).map(|(hwnd, _)| hwnd)
+        }
+    });
+    if let Some(ctrl_hwnd) = panel_to_quit {
+        unsafe {
+            let _ = PostMessageW(Some(ctrl_hwnd), WM_PANEL_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    unsafe {
+        PostQuitMessage(0);
+    }
+}
+
+fn ghost_child_handle() -> Option<HANDLE> {
+    HOST.with_borrow_mut(|state| {
+        let state = state.as_mut()?;
+        let exited = state
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.process.try_wait(), Ok(Some(_))));
+        if exited {
+            state.child = None;
+            state.pending_action = None;
+            return None;
+        }
+        state
+            .child
+            .as_ref()
+            .map(|child| HANDLE(child.process.as_raw_handle()))
+    })
+}
+
+fn reap_exited_child() {
+    HOST.with_borrow_mut(|state| {
+        if let Some(state) = state
+            && let Some(child) = state.child.as_mut()
+            && !matches!(child.process.try_wait(), Ok(None))
+        {
+            state.child = None;
+            state.pending_action = None;
+        }
+    });
+}
+
+fn pump_pending_messages() -> bool {
+    let mut msg = MSG::default();
+    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+        if msg.message == WM_QUIT {
+            return false;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    true
+}
+
+pub(crate) fn run_ghost_host(initial_show: bool) -> Result<()> {
+    let Some(_instance) = Instance::acquire(initial_show)? else {
+        return Ok(());
+    };
+    let preferences_path = Preferences::path();
+    let mut preferences = Preferences::load(preferences_path.as_deref());
+    let installer_hide_applied =
+        if let Some(hide_desktop_icons) = consume_installer_hide_desktop_icons() {
+            preferences.hide_desktop_icons = hide_desktop_icons;
+            true
+        } else {
+            false
+        };
+    let shortcut = Hotkey::parse(&preferences.hotkey).unwrap_or_default();
+    preferences.hotkey = shortcut.to_string();
+    if installer_hide_applied
+        && let Some(path) = preferences_path.as_deref()
+        && let Err(error) = preferences.save(path)
+    {
+        eprintln!("Rust Space preferences: {error}");
+    }
+    if preferences.hide_desktop_icons {
+        let _ = set_windows_desktop_icons_hidden(true);
+    } else {
+        restore_windows_desktop_icons_if_hidden_by_app();
+    }
+    let _host = Host::create(
+        shortcut,
+        preferences.english,
+        preferences.hide_desktop_icons,
+        preferences_path,
+    )?;
+    if initial_show {
+        dispatch_panel_action(PanelAction::Show);
+    }
+    trim_working_set();
+
+    loop {
+        if let Some(handle) = ghost_child_handle() {
+            let wait = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    Some(&[handle]),
+                    INFINITE,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if wait == WAIT_OBJECT_0 || wait == WAIT_FAILED {
+                reap_exited_child();
+                trim_working_set();
+                if !pump_pending_messages() {
+                    break;
+                }
+                continue;
+            }
+            if !pump_pending_messages() {
+                break;
+            }
+        } else {
+            let mut msg = MSG::default();
+            let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if status.0 <= 0 {
+                break;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    let (child, upgrading) = HOST.with_borrow_mut(|state| {
+        state
+            .as_mut()
+            .map_or((None, false), |s| (s.child.take(), s.upgrading))
+    });
+    if !upgrading && let Some(mut child) = child {
+        unsafe {
+            let _ = WaitForSingleObject(HANDLE(child.process.as_raw_handle()), 1500);
+        }
+        let _ = child.process.try_wait();
+    }
+    Ok(())
 }
 
 unsafe extern "system" fn window_proc(
@@ -576,7 +985,7 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let state = HOST.with_borrow(|state| {
+    let snapshot = HOST.with_borrow(|state| {
         state.as_ref().map(|s| {
             (
                 s.reopen_message,
@@ -585,51 +994,305 @@ unsafe extern "system" fn window_proc(
                 s.english,
                 s.hide_desktop_icons,
                 s.hotkey.map(|(id, _)| id),
-                s.send,
             )
         })
     });
-    if let Some((
-        reopen_message,
-        taskbar_created,
-        tray_v4,
-        english,
-        hide_desktop_icons,
-        hotkey_id,
-        send,
-    )) = state
-    {
-        let event = match message {
-            WM_HOTKEY if hotkey_id.is_some_and(|id| wparam.0 == id as usize) => Some(Event::Toggle),
-            WM_TIMER if wparam.0 == TRAY_RETRY_TIMER => {
-                install_tray_icon();
-                None
-            }
-            WM_CLOSE => Some(Event::Quit),
-            WM_ENDSESSION if wparam.0 != 0 => {
-                restore_windows_desktop_icons_if_hidden_by_app();
-                Some(Event::Quit)
-            }
-            TRAY_MESSAGE => match ((lparam.0 as u32) & 0xffff, tray_v4) {
-                (NIN_SELECT | TRAY_KEY_SELECT, true) | (WM_LBUTTONUP, false) => Some(Event::Toggle),
-                (WM_CONTEXTMENU, true) | (WM_RBUTTONUP, false) => {
-                    tray_menu(hwnd, hotkey_id.is_some(), english, hide_desktop_icons)
-                }
-                _ => None,
-            },
-            _ if reopen_message != 0 && reopen_message == message => Some(Event::Show),
-            _ if taskbar_created != 0 && taskbar_created == message => {
-                install_tray_icon();
-                Some(Event::TaskbarCreated)
-            }
-            _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-        };
-        if let Some(event) = event {
-            send(event);
+    let Some((reopen_message, taskbar_created, tray_v4, english, hide_desktop_icons, hotkey_id)) =
+        snapshot
+    else {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    };
+
+    match message {
+        WM_HOTKEY if hotkey_id.is_some_and(|id| wparam.0 == id as usize) => {
+            dispatch_panel_action(PanelAction::Toggle);
+            LRESULT(0)
         }
-        return LRESULT(0);
+        WM_TIMER if wparam.0 == TRAY_RETRY_TIMER => {
+            install_tray_icon();
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize => {
+            post_to_live_panel(WM_PANEL_WALLPAPER_CHANGED, WPARAM(0));
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            begin_host_shutdown(false);
+            LRESULT(0)
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            restore_windows_desktop_icons_if_hidden_by_app();
+            begin_host_shutdown(false);
+            LRESULT(0)
+        }
+        TRAY_MESSAGE => {
+            match ((lparam.0 as u32) & 0xffff, tray_v4) {
+                (NIN_SELECT | TRAY_KEY_SELECT, true) | (WM_LBUTTONUP, false) => {
+                    dispatch_panel_action(PanelAction::Toggle);
+                }
+                (WM_CONTEXTMENU, true) | (WM_RBUTTONUP, false) => {
+                    if let Some(command) =
+                        tray_menu(hwnd, hotkey_id.is_some(), english, hide_desktop_icons)
+                    {
+                        match command {
+                            TrayCommand::Toggle => dispatch_panel_action(PanelAction::Toggle),
+                            TrayCommand::Refresh => dispatch_panel_action(PanelAction::Refresh),
+                            TrayCommand::OpenSettings => {
+                                dispatch_panel_action(PanelAction::OpenSettings)
+                            }
+                            TrayCommand::ToggleDesktopIcons => toggle_host_desktop_icons(),
+                            TrayCommand::Quit => begin_host_shutdown(false),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_HOST_PANEL_READY => {
+            let ctrl_hwnd = HWND(wparam.0 as _);
+            let panel_pid = lparam.0 as u32;
+            if !is_authorized_panel_window(ctrl_hwnd, Some(panel_pid)) {
+                return LRESULT(0);
+            }
+            let (pending, hotkey_available) = HOST.with_borrow_mut(|state| {
+                let Some(state) = state else {
+                    return (None, false);
+                };
+                if let Some(child) = state.child.as_mut()
+                    && child.pid == panel_pid
+                {
+                    child.ctrl_hwnd = Some(ctrl_hwnd);
+                }
+                (state.pending_action.take(), state.hotkey.is_some())
+            });
+            if let Some(action) = pending {
+                unsafe {
+                    if action != PanelAction::Refresh {
+                        let _ = AllowSetForegroundWindow(panel_pid);
+                    }
+                    let _ = PostMessageW(
+                        Some(ctrl_hwnd),
+                        panel_action_message(action),
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            LRESULT(isize::from(hotkey_available))
+        }
+        WM_COPYDATA => {
+            let sender = HWND(wparam.0 as _);
+            if lparam.0 == 0 || !is_authorized_panel_window(sender, None) {
+                return LRESULT(0);
+            }
+            let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+            if cds.dwData != COPYDATA_SET_HOTKEY
+                || cds.cbData as usize != std::mem::size_of::<[u32; 2]>()
+                || cds.lpData.is_null()
+            {
+                return LRESULT(0);
+            }
+            let payload = unsafe { ptr::read_unaligned(cds.lpData.cast::<[u32; 2]>()) };
+            let Some(hotkey) = decode_hotkey_payload(payload) else {
+                return LRESULT(0);
+            };
+            LRESULT(isize::from(replace_hotkey(hotkey)))
+        }
+        WM_HOST_PREFS_UPDATED => {
+            let sender = HWND(wparam.0 as _);
+            if is_authorized_panel_window(sender, None) {
+                reload_host_preferences();
+            }
+            LRESULT(0)
+        }
+        WM_HOST_PREPARE_UPGRADE => {
+            let sender = HWND(wparam.0 as _);
+            if !is_authorized_panel_window(sender, None) {
+                return LRESULT(0);
+            }
+            restore_windows_desktop_icons_if_hidden_by_app();
+            begin_host_shutdown(true);
+            LRESULT(1)
+        }
+        _ if reopen_message != 0 && reopen_message == message => {
+            dispatch_panel_action(PanelAction::Show);
+            LRESULT(0)
+        }
+        _ if taskbar_created != 0 && taskbar_created == message => {
+            install_tray_icon();
+            if hide_desktop_icons {
+                let _ = set_windows_desktop_icons_hidden(true);
+            }
+            post_to_live_panel(WM_PANEL_REFRESH, WPARAM(0));
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
-    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+pub(crate) struct PanelIpc {
+    hwnd: HWND,
+}
+
+impl PanelIpc {
+    pub(crate) fn create(send: fn(PanelEvent)) -> Result<Self> {
+        unsafe {
+            let instance = GetModuleHandleW(None)?.into();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(panel_ctrl_proc),
+                hInstance: instance,
+                lpszClassName: PANEL_CTRL_CLASS,
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                return Err(Error::from_thread());
+            }
+            PANEL_EVENT_SENDER.with_borrow_mut(|slot| *slot = Some(send));
+            let hwnd = match CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PANEL_CTRL_CLASS,
+                w!("Rust Space panel ipc"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(instance),
+                None,
+            ) {
+                Ok(hwnd) => hwnd,
+                Err(error) => {
+                    PANEL_EVENT_SENDER.with_borrow_mut(|slot| *slot = None);
+                    let _ = UnregisterClassW(PANEL_CTRL_CLASS, Some(instance));
+                    return Err(error);
+                }
+            };
+            Ok(Self { hwnd })
+        }
+    }
+
+    pub(crate) fn notify_ready(&self, host_hwnd: isize) -> bool {
+        if !Self::is_host_alive(host_hwnd) {
+            return true;
+        }
+        let mut result = 0usize;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                HWND(host_hwnd as _),
+                WM_HOST_PANEL_READY,
+                WPARAM(self.hwnd.0 as usize),
+                LPARAM(std::process::id() as isize),
+                SMTO_ABORTIFHUNG,
+                1500,
+                Some(&mut result),
+            )
+            .0 != 0
+        };
+        if ok { result != 0 } else { true }
+    }
+
+    pub(crate) fn request_hotkey_change(&self, host_hwnd: isize, hotkey: Hotkey) -> bool {
+        if !Self::is_host_alive(host_hwnd) {
+            return false;
+        }
+        let payload = encode_hotkey_payload(hotkey);
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_SET_HOTKEY,
+            cbData: std::mem::size_of::<[u32; 2]>() as u32,
+            lpData: payload.as_ptr() as *mut _,
+        };
+        let mut result = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                HWND(host_hwnd as _),
+                WM_COPYDATA,
+                WPARAM(self.hwnd.0 as usize),
+                LPARAM(&cds as *const COPYDATASTRUCT as isize),
+                SMTO_ABORTIFHUNG,
+                1000,
+                Some(&mut result),
+            )
+            .0 != 0
+        };
+        sent && result != 0
+    }
+
+    pub(crate) fn notify_prefs_updated(&self, host_hwnd: isize) {
+        if !Self::is_host_alive(host_hwnd) {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(host_hwnd as _)),
+                WM_HOST_PREFS_UPDATED,
+                WPARAM(self.hwnd.0 as usize),
+                LPARAM(0),
+            );
+        }
+    }
+
+    pub(crate) fn prepare_upgrade(&self, host_hwnd: isize) -> bool {
+        if !Self::is_host_alive(host_hwnd) {
+            return false;
+        }
+        let mut result = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                HWND(host_hwnd as _),
+                WM_HOST_PREPARE_UPGRADE,
+                WPARAM(self.hwnd.0 as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                2000,
+                Some(&mut result),
+            )
+            .0 != 0
+        };
+        sent && result != 0
+    }
+
+    pub(crate) fn is_host_alive(host_hwnd: isize) -> bool {
+        host_hwnd != 0 && unsafe { IsWindow(Some(HWND(host_hwnd as _))).as_bool() }
+    }
+}
+
+impl Drop for PanelIpc {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            if let Ok(instance) = GetModuleHandleW(None) {
+                let _ = UnregisterClassW(PANEL_CTRL_CLASS, Some(instance.into()));
+            }
+        }
+        PANEL_EVENT_SENDER.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+unsafe extern "system" fn panel_ctrl_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let event = match message {
+        WM_PANEL_TOGGLE => Some(PanelEvent::Toggle),
+        WM_PANEL_SHOW => Some(PanelEvent::Show),
+        WM_PANEL_SETTINGS => Some(PanelEvent::OpenSettings),
+        WM_PANEL_REFRESH => Some(PanelEvent::Refresh),
+        WM_PANEL_SYNC_ICONS => Some(PanelEvent::SyncDesktopIcons(wparam.0 != 0)),
+        WM_PANEL_WALLPAPER_CHANGED => Some(PanelEvent::WallpaperChanged),
+        WM_PANEL_QUIT => Some(PanelEvent::Quit),
+        _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    };
+    if let Some(event) = event
+        && let Some(send) = PANEL_EVENT_SENDER.with_borrow(|slot| *slot)
+    {
+        send(event);
+    }
+    LRESULT(0)
 }
 
 unsafe extern "system" fn panel_window_proc(
@@ -644,19 +1307,18 @@ unsafe extern "system" fn panel_window_proc(
         unsafe {
             DragFinish(hdrop);
         }
-        if !paths.is_empty() {
-            let send = HOST.with_borrow(|state| state.as_ref().map(|s| s.send));
-            if let Some(send) = send {
-                send(Event::FilesDropped(paths));
-            }
+        if !paths.is_empty()
+            && let Some(send) = PANEL_EVENT_SENDER.with_borrow(|slot| *slot)
+        {
+            send(PanelEvent::FilesDropped(paths));
         }
         return LRESULT(0);
     }
-    if message == WM_ACTIVATE && (wparam.0 & 0xffff) == WA_INACTIVE as usize {
-        let send = HOST.with_borrow(|state| state.as_ref().map(|s| s.send));
-        if let Some(send) = send {
-            send(Event::Deactivated);
-        }
+    if message == WM_ACTIVATE
+        && (wparam.0 & 0xffff) == WA_INACTIVE as usize
+        && let Some(send) = PANEL_EVENT_SENDER.with_borrow(|slot| *slot)
+    {
+        send(PanelEvent::Deactivated);
     }
     let previous = PANEL_HOOK.with_borrow(|slot| {
         slot.filter(|(hooked, _)| *hooked == hwnd)
@@ -684,7 +1346,8 @@ fn window_hwnd(window: &slint::Window) -> Option<HWND> {
     }
 }
 
-pub(crate) fn attach_focus_loss_hook(window: &slint::Window) {
+pub(crate) fn attach_panel_hooks(window: &slint::Window, send: fn(PanelEvent)) {
+    PANEL_EVENT_SENDER.with_borrow_mut(|slot| *slot = Some(send));
     let Some(hwnd) = window_hwnd(window) else {
         return;
     };
@@ -1647,6 +2310,24 @@ mod tests {
             super::parse_reg_dword_flag(REG_SZ, &1u32.to_le_bytes()),
             None
         );
+    }
+
+    #[test]
+    fn hotkey_ipc_payload_round_trips_and_rejects_invalid_values() {
+        let default = crate::hotkey::Hotkey::default();
+        let encoded = super::encode_hotkey_payload(default);
+        assert_eq!(super::decode_hotkey_payload(encoded), Some(default));
+        assert_eq!(super::decode_hotkey_payload([0, 0x20]), None);
+        assert_eq!(super::decode_hotkey_payload([1, 0]), None);
+        assert_eq!(
+            super::decode_hotkey_payload([1, u32::from(u16::MAX) + 1]),
+            None
+        );
+    }
+
+    #[test]
+    fn panel_ipc_is_host_alive_rejects_null_handle() {
+        assert!(!super::PanelIpc::is_host_alive(0));
     }
 
     #[test]

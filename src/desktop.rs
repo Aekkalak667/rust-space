@@ -1335,7 +1335,7 @@ fn read_fallback_thumbnail(path: &Path, edge: i32) -> Option<IconPixels> {
         .extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase)?;
-    if !matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp") {
+    if !matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") {
         return None;
     }
     if std::fs::metadata(path).ok()?.len() > MAX_THUMBNAIL_FILE_BYTES {
