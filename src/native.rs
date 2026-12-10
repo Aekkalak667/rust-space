@@ -1,37 +1,48 @@
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as StdOwnedHandle};
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
-    GetLastError, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
     REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    CreateEventW, CreateMutexW, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
+    WaitForMultipleObjects,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -40,14 +51,15 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOLDERID_LocalAppData, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-    FileOpenDialog, GetScaleFactorForMonitor, IFileOpenDialog, KF_FLAG_DEFAULT, NIF_ICON,
-    NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
+    DROPFILES, DragQueryFileW, FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_PublicDesktop,
+    FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog,
+    GetScaleFactorForMonitor, HDROP, IFileOpenDialog, KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE,
+    NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
     NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SHGetKnownFolderPath, SIGDN_FILESYSPATH,
-    Shell_NotifyIconW,
+    Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, HRESULT, HSTRING, PCWSTR, PWSTR, Result, w};
+use windows::core::{BOOL, Error, GUID, HRESULT, HSTRING, PCWSTR, PWSTR, Result, w};
 
 use crate::{
     hotkey::Hotkey,
@@ -66,6 +78,9 @@ const SECOND_HOTKEY_ID: i32 = 2;
 const TRAY_RETRY_TIMER: usize = 2;
 const TRAY_KEY_SELECT: u32 = NIN_SELECT | 1;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+const DROPEFFECT_COPY: u32 = 1;
+const DROPEFFECT_MOVE: u32 = 2;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Event {
@@ -641,9 +656,9 @@ pub(crate) fn setup_dpi() {
     }
 }
 
-pub(crate) fn local_app_data_dir() -> Option<PathBuf> {
-    let known = unsafe {
-        SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)
+fn known_folder_dir(folder_id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None)
             .ok()
             .and_then(|raw| {
                 if raw.is_null() {
@@ -653,8 +668,157 @@ pub(crate) fn local_app_data_dir() -> Option<PathBuf> {
                 CoTaskMemFree(Some(raw.0.cast()));
                 (!path.as_os_str().is_empty()).then_some(path)
             })
-    };
-    known.or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+    }
+}
+
+pub(crate) fn local_app_data_dir() -> Option<PathBuf> {
+    known_folder_dir(&FOLDERID_LocalAppData)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+}
+
+pub(crate) fn user_desktop_dir() -> Option<PathBuf> {
+    known_folder_dir(&FOLDERID_Desktop)
+}
+
+pub(crate) fn public_desktop_dir() -> Option<PathBuf> {
+    known_folder_dir(&FOLDERID_PublicDesktop)
+}
+
+pub(crate) fn open_folder_in_explorer(path: &Path) {
+    let target = HSTRING::from(path.as_os_str());
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            &target,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+struct ChangeHandle(HANDLE);
+
+impl Drop for ChangeHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FindCloseChangeNotification(self.0);
+        }
+    }
+}
+
+pub(crate) struct DesktopWatcher {
+    stop: Arc<StdOwnedHandle>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DesktopWatcher {
+    pub(crate) fn start(notify: impl Fn() + Send + 'static) -> Option<Self> {
+        let mut dirs = Vec::new();
+        for candidate in [user_desktop_dir(), public_desktop_dir()]
+            .into_iter()
+            .flatten()
+        {
+            if !candidate.is_dir() {
+                continue;
+            }
+            let key = candidate.to_string_lossy().to_ascii_lowercase();
+            if !dirs
+                .iter()
+                .any(|existing: &PathBuf| existing.to_string_lossy().to_ascii_lowercase() == key)
+            {
+                dirs.push(candidate);
+            }
+        }
+        if dirs.is_empty() {
+            return None;
+        }
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok()? };
+        let stop = Arc::new(unsafe { StdOwnedHandle::from_raw_handle(event.0) });
+        let worker_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("rust-space-desktop-watch".into())
+            .spawn(move || {
+                const DEBOUNCE: Duration = Duration::from_millis(180);
+                const MAX_DEBOUNCE: Duration = Duration::from_millis(600);
+                let flags = FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE;
+                let mut watchers = Vec::new();
+                for dir in dirs {
+                    let wide = HSTRING::from(dir.as_os_str());
+                    if let Ok(handle) = unsafe { FindFirstChangeNotificationW(&wide, false, flags) }
+                        && !handle.is_invalid()
+                    {
+                        watchers.push(ChangeHandle(handle));
+                    }
+                }
+                if watchers.is_empty() {
+                    return;
+                }
+                let stop_handle = HANDLE(worker_stop.as_raw_handle());
+                let mut handles = Vec::with_capacity(watchers.len() + 1);
+                handles.push(stop_handle);
+                handles.extend(watchers.iter().map(|item| item.0));
+                loop {
+                    let result = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                    if result == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    let offset = result.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+                    if offset == 0 || offset >= handles.len() {
+                        break;
+                    }
+                    if unsafe { FindNextChangeNotification(handles[offset]) }.is_err() {
+                        break;
+                    }
+                    let first_change = Instant::now();
+                    let max_deadline = first_change + MAX_DEBOUNCE;
+                    let mut deadline = first_change + DEBOUNCE;
+                    loop {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let wait_ms =
+                            deadline.saturating_duration_since(now).as_millis().min(180) as u32;
+                        let wait = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
+                        if wait == WAIT_OBJECT_0 {
+                            return;
+                        }
+                        if wait == WAIT_TIMEOUT {
+                            break;
+                        }
+                        let next_offset = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+                        if next_offset == 0 || next_offset >= handles.len() {
+                            return;
+                        }
+                        if unsafe { FindNextChangeNotification(handles[next_offset]) }.is_err() {
+                            return;
+                        }
+                        deadline = (Instant::now() + DEBOUNCE).min(max_deadline);
+                    }
+                    notify();
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for DesktopWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetEvent(HANDLE(self.stop.as_raw_handle()));
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 pub(crate) fn set_start_with_windows(enabled: bool) -> std::io::Result<()> {
@@ -731,6 +895,22 @@ pub(crate) fn start_with_windows_enabled() -> bool {
     status == ERROR_SUCCESS && value_type == REG_SZ && size > 2
 }
 
+fn open_clipboard_with_retry() -> Option<ClipboardGuard> {
+    for attempt in 0..3 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            return Some(ClipboardGuard);
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    None
+}
+
+fn preferred_drop_effect_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) }
+}
+
 pub(crate) fn copy_text_to_clipboard(text: &str) -> bool {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let Some(bytes) = wide.len().checked_mul(std::mem::size_of::<u16>()) else {
@@ -750,23 +930,12 @@ pub(crate) fn copy_text_to_clipboard(text: &str) -> bool {
         ptr::copy_nonoverlapping(wide.as_ptr(), locked.cast::<u16>(), wide.len());
         let _ = GlobalUnlock(hmem);
     }
-    let mut opened = false;
-    for attempt in 0..3 {
-        if unsafe { OpenClipboard(None) }.is_ok() {
-            opened = true;
-            break;
-        }
-        if attempt < 2 {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-    if !opened {
+    let Some(_clipboard) = open_clipboard_with_retry() else {
         unsafe {
             let _ = GlobalFree(Some(hmem));
         }
         return false;
-    }
-    let _clipboard = ClipboardGuard;
+    };
     if unsafe { EmptyClipboard() }.is_err() {
         unsafe {
             let _ = GlobalFree(Some(hmem));
@@ -780,6 +949,165 @@ pub(crate) fn copy_text_to_clipboard(text: &str) -> bool {
         return false;
     }
     true
+}
+
+pub(crate) fn copy_files_to_clipboard(paths: &[String], cut: bool) -> bool {
+    let mut wide = Vec::new();
+    let mut count = 0usize;
+    for path in paths {
+        if path.is_empty() || path.contains('\0') {
+            continue;
+        }
+        wide.extend(path.encode_utf16());
+        wide.push(0);
+        count += 1;
+    }
+    if count == 0 {
+        return false;
+    }
+    wide.push(0);
+
+    let header_size = std::mem::size_of::<DROPFILES>();
+    let Some(payload_bytes) = wide.len().checked_mul(std::mem::size_of::<u16>()) else {
+        return false;
+    };
+    let Some(total_bytes) = header_size.checked_add(payload_bytes) else {
+        return false;
+    };
+    let Ok(hdrop_mem) = (unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes) }) else {
+        return false;
+    };
+    let locked = unsafe { GlobalLock(hdrop_mem) };
+    if locked.is_null() {
+        unsafe {
+            let _ = GlobalFree(Some(hdrop_mem));
+        }
+        return false;
+    }
+    unsafe {
+        let header = DROPFILES {
+            pFiles: header_size as u32,
+            pt: POINT::default(),
+            fNC: BOOL(0),
+            fWide: BOOL(1),
+        };
+        ptr::write_unaligned(locked.cast::<DROPFILES>(), header);
+        ptr::copy_nonoverlapping(
+            wide.as_ptr(),
+            locked.cast::<u8>().add(header_size).cast::<u16>(),
+            wide.len(),
+        );
+        let _ = GlobalUnlock(hdrop_mem);
+    }
+
+    let drop_effect_fmt = preferred_drop_effect_format();
+    let effect_mem = if drop_effect_fmt != 0 {
+        unsafe { GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>()) }
+            .ok()
+            .and_then(|mem| {
+                let locked_effect = unsafe { GlobalLock(mem) };
+                if locked_effect.is_null() {
+                    unsafe {
+                        let _ = GlobalFree(Some(mem));
+                    }
+                    return None;
+                }
+                let effect = if cut {
+                    DROPEFFECT_MOVE
+                } else {
+                    DROPEFFECT_COPY
+                };
+                unsafe {
+                    ptr::write_unaligned(locked_effect.cast::<u32>(), effect);
+                    let _ = GlobalUnlock(mem);
+                }
+                Some(mem)
+            })
+    } else {
+        None
+    };
+
+    let Some(_clipboard) = open_clipboard_with_retry() else {
+        unsafe {
+            let _ = GlobalFree(Some(hdrop_mem));
+            if let Some(mem) = effect_mem {
+                let _ = GlobalFree(Some(mem));
+            }
+        }
+        return false;
+    };
+    if unsafe { EmptyClipboard() }.is_err()
+        || unsafe { SetClipboardData(CF_HDROP, Some(HANDLE(hdrop_mem.0))) }.is_err()
+    {
+        unsafe {
+            let _ = GlobalFree(Some(hdrop_mem));
+            if let Some(mem) = effect_mem {
+                let _ = GlobalFree(Some(mem));
+            }
+        }
+        return false;
+    }
+    if let Some(mem) = effect_mem
+        && unsafe { SetClipboardData(drop_effect_fmt, Some(HANDLE(mem.0))) }.is_err()
+    {
+        unsafe {
+            let _ = GlobalFree(Some(mem));
+        }
+    }
+    true
+}
+
+pub(crate) fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP).is_ok() }
+}
+
+pub(crate) fn read_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
+    if !clipboard_has_files() {
+        return None;
+    }
+    let _clipboard = open_clipboard_with_retry()?;
+    let handle = unsafe { GetClipboardData(CF_HDROP).ok()? };
+    let hdrop = HDROP(handle.0);
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    if count == 0 {
+        return None;
+    }
+    let mut files = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let len = unsafe { DragQueryFileW(hdrop, index, None) };
+        if len == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u16; len as usize + 1];
+        let written = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) };
+        if written > 0 {
+            let path = PathBuf::from(OsString::from_wide(&buffer[..written as usize]));
+            if !path.as_os_str().is_empty() {
+                files.push(path);
+            }
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    let mut is_cut = false;
+    let drop_effect_fmt = preferred_drop_effect_format();
+    if drop_effect_fmt != 0
+        && let Ok(effect_handle) = unsafe { GetClipboardData(drop_effect_fmt) }
+    {
+        let hmem = HGLOBAL(effect_handle.0);
+        if unsafe { GlobalSize(hmem) } >= std::mem::size_of::<u32>() {
+            let locked = unsafe { GlobalLock(hmem) };
+            if !locked.is_null() {
+                let effect = unsafe { ptr::read_unaligned(locked.cast::<u32>()) };
+                unsafe {
+                    let _ = GlobalUnlock(hmem);
+                }
+                is_cut = (effect & DROPEFFECT_MOVE) != 0;
+            }
+        }
+    }
+    Some((files, is_cut))
 }
 
 pub(crate) fn choose_wallpaper_async(

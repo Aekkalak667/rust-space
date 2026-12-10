@@ -1,14 +1,17 @@
 use std::collections::VecDeque;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::FileTypeExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::time::UNIX_EPOCH;
 
 use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, Limits};
-use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, HANDLE, HWND, SIZE};
+use windows::Win32::Foundation::{
+    E_FAIL, E_OUTOFMEMORY, E_UNEXPECTED, ERROR_CANCELLED, HANDLE, HWND, SIZE,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC,
@@ -22,20 +25,22 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CSIDL_DESKTOP, FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, IEnumIDList, IFolderView,
-    ILCombine, IPersistFolder2, IShellBrowser, IShellFolder, IShellItem, IShellItemImageFactory,
+    CSIDL_DESKTOP, FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, IEnumIDList, IFolderView, ILCombine,
+    IPersistFolder2, IShellBrowser, IShellFolder, IShellItem, IShellItemImageFactory,
     IShellWindows, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS,
-    SHCreateItemFromIDList, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
-    SHGetDesktopFolder, SHGetNameFromIDList, SHOpenFolderAndSelectItems, SID_STopLevelBrowser,
-    SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_CROPTOSQUARE, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY, SVGIO_ALLVIEW,
-    SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW, ShellWindows,
+    SHCreateItemFromIDList, SHELLEXECUTEINFOW, SHEmptyRecycleBinW, SHFILEOPSTRUCTW,
+    SHFileOperationW, SHGetDesktopFolder, SHGetNameFromIDList, SHOpenFolderAndSelectItems,
+    SID_STopLevelBrowser, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_CROPTOSQUARE, SIIGBF_ICONONLY,
+    SIIGBF_THUMBNAILONLY, SVGIO_ALLVIEW, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW,
+    ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
     PeekMessageW, QS_ALLINPUT, SW_SHOWNORMAL, TranslateMessage,
 };
-use windows::core::{Error, Interface, PCWSTR, Result};
+use windows::core::{Error, HRESULT, Interface, PCWSTR, Result};
 
 use crate::catalog::FileMeta;
 use crate::icon_treatment::{
@@ -79,9 +84,29 @@ pub(crate) enum Command {
         index: usize,
         request: u64,
     },
-    DeleteToRecycleBin {
+    DeleteItems {
+        generation: u64,
+        indices: Vec<usize>,
+        permanent: bool,
+        request: u64,
+    },
+    RenameItem {
         generation: u64,
         index: usize,
+        new_name: String,
+        request: u64,
+    },
+    PasteFiles {
+        sources: Vec<PathBuf>,
+        cut: bool,
+        request: u64,
+    },
+    CreateItem {
+        name: String,
+        is_folder: bool,
+        request: u64,
+    },
+    EmptyRecycleBin {
         request: u64,
     },
 }
@@ -102,7 +127,7 @@ pub(crate) enum Event {
         request: u64,
         result: std::result::Result<(), String>,
     },
-    Deleted {
+    Mutated {
         request: u64,
         result: std::result::Result<(), String>,
     },
@@ -231,15 +256,47 @@ pub(crate) fn start(send_event: impl Fn(Event) + Send + 'static) -> std::io::Res
                             });
                         send_event(Event::Opened { request, result });
                     }
-                    Ok(Command::DeleteToRecycleBin {
+                    Ok(Command::DeleteItems {
+                        generation: revision,
+                        indices,
+                        permanent,
+                        request,
+                    }) => {
+                        let result = delete_items(&ids, generation, revision, &indices, permanent);
+                        send_event(Event::Mutated { request, result });
+                    }
+                    Ok(Command::RenameItem {
                         generation: revision,
                         index,
+                        new_name,
                         request,
                     }) => {
                         let result = current_entry(&ids, generation, revision, index)
                             .ok_or_else(|| "Desktop changed".to_owned())
-                            .and_then(|item| delete_to_recycle_bin(&item.id));
-                        send_event(Event::Deleted { request, result });
+                            .and_then(|item| rename_worker_item(item, &new_name));
+                        send_event(Event::Mutated { request, result });
+                    }
+                    Ok(Command::PasteFiles {
+                        sources,
+                        cut,
+                        request,
+                    }) => {
+                        let result = paste_files(&sources, cut);
+                        send_event(Event::Mutated { request, result });
+                    }
+                    Ok(Command::CreateItem {
+                        name,
+                        is_folder,
+                        request,
+                    }) => {
+                        let result = crate::native::user_desktop_dir()
+                            .ok_or_else(|| "Desktop folder unavailable".to_owned())
+                            .and_then(|dir| create_item_in_dir(&dir, &name, is_folder).map(|_| ()));
+                        send_event(Event::Mutated { request, result });
+                    }
+                    Ok(Command::EmptyRecycleBin { request }) => {
+                        let result = empty_recycle_bin();
+                        send_event(Event::Mutated { request, result });
                     }
                     Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break,
                     Err(TryRecvError::Empty) => {
@@ -514,18 +571,103 @@ fn reveal_entry(id: &Pidl) -> Result<()> {
     unsafe { SHOpenFolderAndSelectItems(id.as_ptr(), None, 0) }
 }
 
-fn delete_to_recycle_bin(id: &Pidl) -> std::result::Result<(), String> {
-    let path = shell_name(id, SIGDN_FILESYSPATH)
-        .map_err(|_| "Item cannot be moved to the Recycle Bin".to_owned())?;
-    if path.is_empty() || path.contains('\0') {
-        return Err("Invalid filesystem path".to_owned());
+pub(crate) fn validate_filename(name: &str) -> std::result::Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("empty".to_owned());
     }
-    // SHFileOperationW expects a double-null-terminated UTF-16 string list.
-    let from: Vec<u16> = path.encode_utf16().chain([0, 0]).collect();
+    if trimmed == "." || trimmed == ".." {
+        return Err("invalid".to_owned());
+    }
+    if trimmed.ends_with('.') {
+        return Err("trailing_dot".to_owned());
+    }
+    if trimmed.chars().count() > 240 {
+        return Err("too_long".to_owned());
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return Err("invalid_chars".to_owned());
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err("reserved".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn delete_items(
+    ids: &[WorkerItem],
+    generation: u64,
+    expected: u64,
+    indices: &[usize],
+    permanent: bool,
+) -> std::result::Result<(), String> {
+    if generation != expected {
+        return Err("Desktop changed".to_owned());
+    }
+    let mut from = Vec::new();
+    let mut seen = Vec::new();
+    for &index in indices {
+        if seen.contains(&index) {
+            continue;
+        }
+        seen.push(index);
+        let Some(item) = ids.get(index) else {
+            continue;
+        };
+        let path = item
+            .path
+            .clone()
+            .or_else(|| shell_name(&item.id, SIGDN_FILESYSPATH).ok());
+        let Some(path) = path else {
+            continue;
+        };
+        if path.is_empty() || path.contains('\0') {
+            continue;
+        }
+        from.extend(path.encode_utf16());
+        from.push(0);
+    }
+    if from.is_empty() {
+        return Err("No deletable items".to_owned());
+    }
+    from.push(0);
+    let flags = if permanent {
+        FOF_NOCONFIRMATION.0 as u16
+    } else {
+        (FOF_ALLOWUNDO.0 | FOF_WANTNUKEWARNING.0) as u16
+    };
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_WANTNUKEWARNING.0) as u16,
+        fFlags: flags,
         ..Default::default()
     };
     let status = unsafe { SHFileOperationW(&mut op) };
@@ -533,9 +675,115 @@ fn delete_to_recycle_bin(id: &Pidl) -> std::result::Result<(), String> {
         return Err(format!("SHFileOperationW failed with code {status:#x}"));
     }
     if op.fAnyOperationsAborted.as_bool() {
-        return Err("Delete cancelled".to_owned());
+        return Err("cancelled".to_owned());
     }
     Ok(())
+}
+
+fn rename_worker_item(item: &WorkerItem, new_name: &str) -> std::result::Result<(), String> {
+    let path = item
+        .path
+        .clone()
+        .or_else(|| shell_name(&item.id, SIGDN_FILESYSPATH).ok())
+        .ok_or_else(|| "Item cannot be renamed".to_owned())?;
+    rename_item_at_path(Path::new(&path), new_name).map(|_| ())
+}
+
+fn rename_item_at_path(source: &Path, new_name: &str) -> std::result::Result<PathBuf, String> {
+    let clean = validate_filename(new_name)?;
+    let parent = source
+        .parent()
+        .ok_or_else(|| "Item has no parent directory".to_owned())?;
+    let current_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if current_name == clean {
+        return Ok(source.to_path_buf());
+    }
+    let target = parent.join(&clean);
+    let case_only = current_name.to_lowercase() == clean.to_lowercase();
+    if !case_only && std::fs::symlink_metadata(&target).is_ok() {
+        return Err("exists".to_owned());
+    }
+    std::fs::rename(source, &target).map_err(|error| error.to_string())?;
+    Ok(target)
+}
+
+fn create_item_in_dir(
+    dir: &Path,
+    name: &str,
+    is_folder: bool,
+) -> std::result::Result<PathBuf, String> {
+    let clean = validate_filename(name)?;
+    let target = dir.join(&clean);
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err("exists".to_owned());
+    }
+    if is_folder {
+        std::fs::create_dir(&target).map_err(|error| error.to_string())?;
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(target)
+}
+
+fn paste_files(sources: &[PathBuf], cut: bool) -> std::result::Result<(), String> {
+    let destination =
+        crate::native::user_desktop_dir().ok_or_else(|| "Desktop folder unavailable".to_owned())?;
+    let mut from = Vec::new();
+    for source in sources {
+        if source.as_os_str().is_empty() {
+            continue;
+        }
+        let encoded: Vec<u16> = source.as_os_str().encode_wide().collect();
+        if encoded.is_empty() || encoded.contains(&0) {
+            continue;
+        }
+        from.extend(encoded);
+        from.push(0);
+    }
+    if from.is_empty() {
+        return Err("Clipboard has no valid files".to_owned());
+    }
+    from.push(0);
+    let to: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain([0, 0])
+        .collect();
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: if cut { FO_MOVE } else { FO_COPY },
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR(to.as_ptr()),
+        fFlags: (FOF_RENAMEONCOLLISION.0 | FOF_ALLOWUNDO.0) as u16,
+        ..Default::default()
+    };
+    let status = unsafe { SHFileOperationW(&mut op) };
+    if status != 0 {
+        return Err(format!("SHFileOperationW failed with code {status:#x}"));
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        return Err("cancelled".to_owned());
+    }
+    Ok(())
+}
+
+fn empty_recycle_bin() -> std::result::Result<(), String> {
+    match unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), 0) } {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.code() == E_UNEXPECTED
+                || error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 struct IconBitmap(HBITMAP);
@@ -960,6 +1208,97 @@ mod tests {
         fs::remove_file(&jpg_path).unwrap();
         fs::remove_file(&webp_path).unwrap();
         fs::remove_file(&txt_path).unwrap();
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn validate_filename_accepts_valid_names_and_rejects_illegal_windows_names() {
+        assert_eq!(
+            super::validate_filename("  notes.txt  ").unwrap(),
+            "notes.txt"
+        );
+        assert_eq!(
+            super::validate_filename("เอกสาร งาน.pdf").unwrap(),
+            "เอกสาร งาน.pdf"
+        );
+        assert_eq!(
+            super::validate_filename(".gitignore").unwrap(),
+            ".gitignore"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "trailing.",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "line\nbreak",
+            "CON",
+            "nul.txt",
+            "Com1.log",
+            "lpt9",
+        ] {
+            assert!(
+                super::validate_filename(bad).is_err(),
+                "expected invalid filename for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_and_rename_item_helpers_handle_folders_files_collisions_and_case_changes() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rust-space-file-ops-{nonce}"));
+        fs::create_dir(&root).unwrap();
+
+        let folder = super::create_item_in_dir(&root, "Projects", true).unwrap();
+        assert!(folder.is_dir());
+        assert_eq!(
+            super::create_item_in_dir(&root, "projects", true).unwrap_err(),
+            "exists"
+        );
+
+        let file = super::create_item_in_dir(&root, "notes.txt", false).unwrap();
+        assert!(file.is_file());
+        assert_eq!(
+            super::create_item_in_dir(&root, "notes.txt", false).unwrap_err(),
+            "exists"
+        );
+
+        // Case-only rename on the same file succeeds.
+        let recased = super::rename_item_at_path(&file, "Notes.txt").unwrap();
+        assert!(recased.is_file());
+
+        // Renaming onto an existing sibling is rejected.
+        let other = super::create_item_in_dir(&root, "other.txt", false).unwrap();
+        assert_eq!(
+            super::rename_item_at_path(&recased, "OTHER.txt").unwrap_err(),
+            "exists"
+        );
+
+        // Normal rename moves the file.
+        let renamed = super::rename_item_at_path(&recased, "todo.txt").unwrap();
+        assert!(renamed.is_file());
+        assert!(!recased.exists());
+
+        fs::remove_file(&renamed).unwrap();
+        fs::remove_file(&other).unwrap();
+        fs::remove_dir(&folder).unwrap();
         fs::remove_dir(&root).unwrap();
     }
 

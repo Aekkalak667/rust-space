@@ -134,6 +134,15 @@ impl IconCache {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MutationKind {
+    Delete { permanent: bool },
+    Rename,
+    Paste { cut: bool },
+    Create { is_folder: bool },
+    EmptyRecycleBin,
+}
+
 #[derive(Default)]
 struct Session {
     visibility: Visibility,
@@ -147,7 +156,10 @@ struct Session {
     generation: u64,
     request_serial: u64,
     opening: Option<u64>,
-    deleting: Option<u64>,
+    mutating: Option<(u64, MutationKind)>,
+    cut_identities: BTreeSet<String>,
+    pending_rename_index: Option<usize>,
+    pending_permanent_delete: Vec<usize>,
     icon_cache: IconCache,
     icon_edge: i32,
     thumbnail_edge: i32,
@@ -169,6 +181,7 @@ struct Application {
     categories_model: Rc<VecModel<CategoryTile>>,
     targets_model: Rc<VecModel<CategoryTile>>,
     shell: ShellSender,
+    watcher: RefCell<Option<native::DesktopWatcher>>,
     wallpaper: Sender<wallpaper::Request>,
     wallpaper_state: RefCell<WallpaperState>,
     wallpaper_timer: Timer,
@@ -261,6 +274,19 @@ fn build_tile(file: &FileMeta) -> DesktopTile {
     tile.has_path = file.path.is_some();
     tile.is_folder = file.folder;
     tile.is_exec = is_executable_file(file);
+    tile.is_recycle_bin = file.is_recycle_bin;
+    tile
+}
+
+fn rendered_tile_for(session: &Session, entry_index: usize) -> DesktopTile {
+    let entry = &session.entries[entry_index];
+    let mut tile = entry.tile.clone();
+    tile.marked = session.selection.contains(&entry_index);
+    tile.cut = entry
+        .file
+        .identity
+        .as_deref()
+        .is_some_and(|id| session.cut_identities.contains(&catalog::identity_key(id)));
     tile
 }
 
@@ -349,6 +375,7 @@ impl Application {
             preferences: RefCell::new(preferences),
             preferences_path,
             shell,
+            watcher: RefCell::new(None),
             wallpaper,
             session: RefCell::default(),
             rendered_tiles,
@@ -389,7 +416,25 @@ impl Application {
         self.panel
             .on_activate(|index| with_app(|app| app.activate(index)));
         self.panel
+            .on_tile_clicked(|index, ctrl| with_app(|app| app.tile_clicked(index, ctrl)));
+        self.panel
             .on_tile_action(|index, action| with_app(|app| app.tile_action(index, &action)));
+        self.panel
+            .on_empty_action(|action| with_app(|app| app.empty_action(&action)));
+        self.panel.on_submit_item_dialog(|mode, value| {
+            with_app(|app| app.submit_item_dialog(mode, &value))
+        });
+        self.panel
+            .on_confirm_permanent_delete(|| with_app(Self::confirm_permanent_delete));
+        self.panel
+            .on_copy_selected(|cut| with_app(|app| app.copy_selected(cut)));
+        self.panel.on_paste_files(|| with_app(Self::paste_files));
+        self.panel
+            .on_delete_selected(|permanent| with_app(|app| app.delete_selected(permanent)));
+        self.panel
+            .on_open_rename_dialog(|index| with_app(|app| app.open_rename_dialog(index)));
+        self.panel
+            .on_check_clipboard(|| with_app(Self::check_clipboard));
         self.panel
             .on_inspect_icon(|index| with_app(|app| app.inspect_icon(index)));
         self.panel
@@ -413,6 +458,10 @@ impl Application {
                 app.panel.set_dialog_status("".into());
                 let clear_selection = {
                     let mut session = app.session.borrow_mut();
+                    if app.panel.get_dialog() == 0 {
+                        session.pending_rename_index = None;
+                        session.pending_permanent_delete.clear();
+                    }
                     if app.panel.get_dialog() == 0
                         && !session.select_mode
                         && !session.selection.is_empty()
@@ -425,6 +474,7 @@ impl Application {
                 };
                 if clear_selection {
                     app.sync_selection();
+                    app.render_viewport(true, false);
                 }
             })
         });
@@ -489,8 +539,7 @@ impl Application {
         let Some(slot) = rendered_slice.iter().position(|&vis| vis == entry_index) else {
             return;
         };
-        let mut tile = session.entries[entry_index].tile.clone();
-        tile.marked = session.selection.contains(&entry_index);
+        let tile = rendered_tile_for(&session, entry_index);
         drop(session);
         self.rendered_tiles.set_row_data(slot, tile);
     }
@@ -602,8 +651,7 @@ impl Application {
                 .chain(evicted_indices)
                 .filter_map(|entry_index| {
                     let slot = rendered_slice.iter().position(|&vis| vis == entry_index)?;
-                    let mut tile = session.entries[entry_index].tile.clone();
-                    tile.marked = session.selection.contains(&entry_index);
+                    let tile = rendered_tile_for(&session, entry_index);
                     Some((slot, tile))
                 })
                 .collect::<Vec<_>>()
@@ -638,6 +686,8 @@ impl Application {
             .set_auto_hide_on_blur(preferences.auto_hide_on_blur);
         self.panel
             .set_start_with_windows(preferences.start_with_windows);
+        self.panel
+            .set_double_click_open(preferences.double_click_open);
         self.panel
             .set_sort_order(preferences.sort_order.clamp(0, 3));
         self.panel.set_shortcut(preferences.hotkey.as_str().into());
@@ -720,6 +770,7 @@ impl Application {
             preferences.motion = draft.motion;
             preferences.auto_hide_on_blur = draft.auto_hide_on_blur;
             preferences.start_with_windows = draft.start_with_windows;
+            preferences.double_click_open = draft.double_click_open;
             preferences.hotkey = shortcut;
             preferences.font = draft.font.clamp(0, 3);
             preferences.text_scale = draft.text_scale.clamp(0, 2);
@@ -1163,6 +1214,17 @@ impl Application {
         if self.panel.get_dialog() == 0 {
             self.panel.invoke_focus_search();
         }
+        if self.watcher.borrow().is_none() {
+            *self.watcher.borrow_mut() = native::DesktopWatcher::start(|| {
+                let _ = slint::invoke_from_event_loop(|| {
+                    with_app(|app| {
+                        if app.session.borrow().visibility.expanded {
+                            app.refresh();
+                        }
+                    });
+                });
+            });
+        }
         self.update_wallpaper_timer();
     }
 
@@ -1195,6 +1257,7 @@ impl Application {
 
     fn finish_hide(&self, token: u64) {
         if self.session.borrow_mut().visibility.finish_hide(token) {
+            *self.watcher.borrow_mut() = None;
             let _ = self.panel.hide();
             self.clear_wallpaper_resources();
             self.panel.set_imported_preview(Image::default());
@@ -1440,11 +1503,7 @@ impl Application {
         }
         let rows: Vec<_> = session.visible[range.clone()]
             .iter()
-            .map(|&index| {
-                let mut tile = session.entries[index].tile.clone();
-                tile.marked = session.selection.contains(&index);
-                tile
-            })
+            .map(|&index| rendered_tile_for(&session, index))
             .collect();
         session.rendered = range;
         drop(session);
@@ -1526,8 +1585,7 @@ impl Application {
                         entry.tile.icon = icon;
                         entry.tile.has_icon = true;
                         entry.icon_requested = true;
-                        let mut tile = entry.tile.clone();
-                        tile.marked = session.selection.contains(&index);
+                        let tile = rendered_tile_for(&session, index);
                         rehydrated.push((slot, tile));
                         continue;
                     }
@@ -1734,6 +1792,98 @@ impl Application {
         }
     }
 
+    fn tile_clicked(&self, visible: i32, ctrl: bool) {
+        if visible < 0 {
+            let had_selection = {
+                let mut session = self.session.borrow_mut();
+                let had = !session.selection.is_empty();
+                session.selection.clear();
+                had
+            };
+            self.panel.set_selected(-1);
+            if had_selection {
+                self.sync_selection();
+                self.render_viewport(true, false);
+            }
+            return;
+        }
+        let Ok(visible_idx) = usize::try_from(visible) else {
+            return;
+        };
+        let mut session = self.session.borrow_mut();
+        if !session.visibility.expanded || self.panel.get_loading() || self.panel.get_dialog() != 0
+        {
+            return;
+        }
+        let Some(&index) = session.visible.get(visible_idx) else {
+            return;
+        };
+        if ctrl {
+            if session.selection.is_empty()
+                && let Ok(previous) = usize::try_from(self.panel.get_selected())
+                && previous != visible_idx
+                && let Some(&prev_index) = session.visible.get(previous)
+            {
+                session.selection.insert(prev_index);
+            }
+            if !session.selection.insert(index) {
+                session.selection.remove(&index);
+            }
+            drop(session);
+            self.panel.set_selected(visible);
+            self.sync_selection();
+            self.render_viewport(true, false);
+        } else {
+            let had_selection = !session.selection.is_empty();
+            session.selection.clear();
+            drop(session);
+            self.panel.set_selected(visible);
+            if had_selection {
+                self.sync_selection();
+                self.render_viewport(true, false);
+            }
+        }
+    }
+
+    fn show_toast(&self, notice: &'static str) {
+        self.panel.set_message(notice.into());
+        self.message_timer
+            .start(TimerMode::SingleShot, Duration::from_secs(2), move || {
+                with_app(|app| {
+                    if app.panel.get_message().as_str() == notice {
+                        app.panel.set_message("".into());
+                    }
+                });
+            });
+    }
+
+    fn selected_entry_indices(&self) -> Vec<usize> {
+        let session = self.session.borrow();
+        if !session.selection.is_empty() {
+            return session.selection.iter().copied().collect();
+        }
+        usize::try_from(self.panel.get_selected())
+            .ok()
+            .and_then(|row| session.visible.get(row).copied())
+            .into_iter()
+            .collect()
+    }
+
+    fn target_entry_indices(&self, visible: i32) -> Vec<usize> {
+        let session = self.session.borrow();
+        let Some(&clicked) = usize::try_from(visible)
+            .ok()
+            .and_then(|row| session.visible.get(row))
+        else {
+            return Vec::new();
+        };
+        if session.selection.contains(&clicked) {
+            session.selection.iter().copied().collect()
+        } else {
+            vec![clicked]
+        }
+    }
+
     fn tile_action(&self, visible: i32, action: &str) {
         match action {
             "open" => self.activate(visible),
@@ -1741,11 +1891,357 @@ impl Application {
             "properties" => self.open_with_verb(visible, "properties"),
             "reveal" => self.reveal_item(visible),
             "copy-path" => self.copy_item_path(visible),
+            "copy" => self.copy_entries(&self.target_entry_indices(visible), false),
+            "cut" => self.copy_entries(&self.target_entry_indices(visible), true),
             "assign" => self.assign_single_item(visible),
             "remove-from-category" => self.remove_single_from_category(visible),
             "inspect-icon" => self.inspect_icon(visible),
-            "recycle" => self.recycle_item(visible),
+            "empty-recycle-bin" => self.empty_recycle_bin(),
+            "recycle" => self.delete_entries(self.target_entry_indices(visible), false),
             _ => {}
+        }
+    }
+
+    fn empty_action(&self, action: &str) {
+        match action {
+            "new-folder" => {
+                self.panel.set_dialog_error("".into());
+                self.panel.set_item_dialog_mode(2);
+                self.panel.set_item_dialog_value("".into());
+                self.panel.set_dialog(6);
+            }
+            "new-file" => {
+                self.panel.set_dialog_error("".into());
+                self.panel.set_item_dialog_mode(3);
+                self.panel.set_item_dialog_value("".into());
+                self.panel.set_dialog(6);
+            }
+            "paste" => self.paste_files(),
+            "refresh" => self.refresh(),
+            "open-desktop" => {
+                if let Some(dir) = native::user_desktop_dir() {
+                    native::lower_window(self.panel.window());
+                    native::open_folder_in_explorer(&dir);
+                    self.hide();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_clipboard(&self) {
+        self.panel.set_can_paste(native::clipboard_has_files());
+    }
+
+    fn copy_selected(&self, cut: bool) {
+        let indices = self.selected_entry_indices();
+        self.copy_entries(&indices, cut);
+    }
+
+    fn copy_entries(&self, indices: &[usize], cut: bool) {
+        let (paths, keys) = {
+            let session = self.session.borrow();
+            let mut paths = Vec::new();
+            let mut keys = BTreeSet::new();
+            for &index in indices {
+                if let Some(entry) = session.entries.get(index)
+                    && let Some(path) = &entry.file.path
+                {
+                    paths.push(path.clone());
+                    if let Some(identity) = &entry.file.identity {
+                        keys.insert(catalog::identity_key(identity));
+                    }
+                }
+            }
+            (paths, keys)
+        };
+        if paths.is_empty() {
+            return;
+        }
+        if native::copy_files_to_clipboard(&paths, cut) {
+            {
+                let mut session = self.session.borrow_mut();
+                if cut {
+                    session.cut_identities = keys;
+                } else {
+                    session.cut_identities.clear();
+                }
+            }
+            self.render_viewport(true, false);
+            let notice = if cut {
+                self.local("ตัดรายการไปยังคลิปบอร์ดแล้ว", "Cut to clipboard")
+            } else {
+                self.local("คัดลอกรายการไปยังคลิปบอร์ดแล้ว", "Copied to clipboard")
+            };
+            self.show_toast(notice);
+        } else {
+            self.panel.set_message(
+                self.local("คัดลอกไฟล์ไม่สำเร็จ", "Could not copy files to clipboard")
+                    .into(),
+            );
+        }
+    }
+
+    fn paste_files(&self) {
+        let Some((sources, cut)) = native::read_clipboard_files() else {
+            self.show_toast(self.local("ไม่มีไฟล์ในคลิปบอร์ด", "No files in clipboard"));
+            return;
+        };
+        let mut session = self.session.borrow_mut();
+        if !session.visibility.expanded
+            || self.panel.get_loading()
+            || self.panel.get_dialog() != 0
+            || session.opening.is_some()
+            || session.mutating.is_some()
+        {
+            return;
+        }
+        session.request_serial = session.request_serial.wrapping_add(1);
+        let request = session.request_serial;
+        native::lower_window(self.panel.window());
+        if self
+            .shell
+            .send(Command::PasteFiles {
+                sources,
+                cut,
+                request,
+            })
+            .is_ok()
+        {
+            session.mutating = Some((request, MutationKind::Paste { cut }));
+        }
+    }
+
+    fn open_rename_dialog(&self, visible: i32) {
+        let Ok(visible_idx) = usize::try_from(visible) else {
+            return;
+        };
+        let (index, initial_name) = {
+            let session = self.session.borrow();
+            let Some(&index) = session.visible.get(visible_idx) else {
+                return;
+            };
+            let Some(entry) = session.entries.get(index) else {
+                return;
+            };
+            let Some(path) = entry.file.path.as_deref() else {
+                return;
+            };
+            let initial = std::path::Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map_or_else(|| entry.file.name.clone(), str::to_owned);
+            (index, initial)
+        };
+        self.session.borrow_mut().pending_rename_index = Some(index);
+        self.panel.set_dialog_error("".into());
+        self.panel.set_item_dialog_mode(1);
+        self.panel.set_item_dialog_value(initial_name.into());
+        self.panel.set_dialog(6);
+    }
+
+    fn localize_filename_error(&self, code: &str) -> &'static str {
+        match code {
+            "empty" => self.local("กรุณาใส่ชื่อ", "Please enter a name"),
+            "invalid_chars" => self.local(
+                "ชื่อต้องไม่มีอักขระ \\ / : * ? \" < > |",
+                "Name cannot contain \\ / : * ? \" < > |",
+            ),
+            "trailing_dot" => self.local("ชื่อต้องไม่ลงท้ายด้วยจุด", "Name cannot end with a period"),
+            "reserved" => self.local(
+                "ชื่อนี้สงวนไว้โดยระบบ Windows",
+                "This name is reserved by Windows",
+            ),
+            "too_long" => self.local("ชื่อยาวเกินไป", "Name is too long"),
+            "exists" => self.local(
+                "มีไฟล์หรือโฟลเดอร์ชื่อนี้อยู่แล้ว",
+                "An item with that name already exists",
+            ),
+            _ => self.local("ชื่อไฟล์ไม่ถูกต้อง", "Invalid file name"),
+        }
+    }
+
+    fn submit_item_dialog(&self, mode: i32, raw_name: &str) {
+        let clean = match desktop::validate_filename(raw_name) {
+            Ok(name) => name,
+            Err(code) => {
+                self.panel
+                    .set_dialog_error(self.localize_filename_error(&code).into());
+                return;
+            }
+        };
+        let mut session = self.session.borrow_mut();
+        if session.mutating.is_some() {
+            return;
+        }
+        session.request_serial = session.request_serial.wrapping_add(1);
+        let request = session.request_serial;
+        let generation = session.generation;
+        match mode {
+            1 => {
+                let Some(index) = session.pending_rename_index else {
+                    drop(session);
+                    self.panel.invoke_close_dialog();
+                    return;
+                };
+                if self
+                    .shell
+                    .send(Command::RenameItem {
+                        generation,
+                        index,
+                        new_name: clean,
+                        request,
+                    })
+                    .is_ok()
+                {
+                    session.mutating = Some((request, MutationKind::Rename));
+                }
+            }
+            2 | 3 => {
+                let is_folder = mode == 2;
+                if self
+                    .shell
+                    .send(Command::CreateItem {
+                        name: clean,
+                        is_folder,
+                        request,
+                    })
+                    .is_ok()
+                {
+                    session.mutating = Some((request, MutationKind::Create { is_folder }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn delete_selected(&self, permanent: bool) {
+        let indices = self.selected_entry_indices();
+        self.delete_entries(indices, permanent);
+    }
+
+    fn delete_entries(&self, indices: Vec<usize>, permanent: bool) {
+        let deletable: Vec<usize> = {
+            let session = self.session.borrow();
+            indices
+                .into_iter()
+                .filter(|&index| {
+                    session
+                        .entries
+                        .get(index)
+                        .is_some_and(|entry| entry.file.path.is_some())
+                })
+                .collect()
+        };
+        if deletable.is_empty() {
+            return;
+        }
+        if permanent {
+            let label = {
+                let session = self.session.borrow();
+                let english = self.preferences.borrow().english;
+                if deletable.len() == 1 {
+                    let name = session
+                        .entries
+                        .get(deletable[0])
+                        .map_or("", |entry| entry.file.name.as_str());
+                    if english {
+                        format!(
+                            "Permanently delete “{name}”? This cannot be undone and will not go to the Recycle Bin."
+                        )
+                    } else {
+                        format!("ลบ “{name}” แบบถาวรโดยไม่ส่งลงถังขยะ? การกระทำนี้ไม่สามารถย้อนกลับได้")
+                    }
+                } else if english {
+                    format!(
+                        "Permanently delete {} items? This cannot be undone and will not go to the Recycle Bin.",
+                        deletable.len()
+                    )
+                } else {
+                    format!(
+                        "ลบ {} รายการแบบถาวรโดยไม่ส่งลงถังขยะ? การกระทำนี้ไม่สามารถย้อนกลับได้",
+                        deletable.len()
+                    )
+                }
+            };
+            self.session.borrow_mut().pending_permanent_delete = deletable;
+            self.panel.set_dialog_error("".into());
+            self.panel.set_permanent_delete_label(label.into());
+            self.panel.set_dialog(7);
+            return;
+        }
+        let mut session = self.session.borrow_mut();
+        if !session.visibility.expanded
+            || self.panel.get_loading()
+            || self.panel.get_dialog() != 0
+            || session.opening.is_some()
+            || session.mutating.is_some()
+        {
+            return;
+        }
+        session.request_serial = session.request_serial.wrapping_add(1);
+        let (request, generation) = (session.request_serial, session.generation);
+        native::lower_window(self.panel.window());
+        if self
+            .shell
+            .send(Command::DeleteItems {
+                generation,
+                indices: deletable,
+                permanent: false,
+                request,
+            })
+            .is_ok()
+        {
+            session.mutating = Some((request, MutationKind::Delete { permanent: false }));
+        }
+    }
+
+    fn confirm_permanent_delete(&self) {
+        let mut session = self.session.borrow_mut();
+        if session.mutating.is_some() {
+            return;
+        }
+        let indices = std::mem::take(&mut session.pending_permanent_delete);
+        if indices.is_empty() {
+            drop(session);
+            self.panel.invoke_close_dialog();
+            return;
+        }
+        session.request_serial = session.request_serial.wrapping_add(1);
+        let (request, generation) = (session.request_serial, session.generation);
+        if self
+            .shell
+            .send(Command::DeleteItems {
+                generation,
+                indices,
+                permanent: true,
+                request,
+            })
+            .is_ok()
+        {
+            session.mutating = Some((request, MutationKind::Delete { permanent: true }));
+        }
+    }
+
+    fn empty_recycle_bin(&self) {
+        let mut session = self.session.borrow_mut();
+        if !session.visibility.expanded
+            || self.panel.get_loading()
+            || self.panel.get_dialog() != 0
+            || session.opening.is_some()
+            || session.mutating.is_some()
+        {
+            return;
+        }
+        session.request_serial = session.request_serial.wrapping_add(1);
+        let request = session.request_serial;
+        native::lower_window(self.panel.window());
+        if self
+            .shell
+            .send(Command::EmptyRecycleBin { request })
+            .is_ok()
+        {
+            session.mutating = Some((request, MutationKind::EmptyRecycleBin));
         }
     }
 
@@ -1833,16 +2329,7 @@ impl Application {
             return;
         };
         if native::copy_text_to_clipboard(&text) {
-            let notice = self.local("คัดลอกเส้นทางแล้ว", "Path copied");
-            self.panel.set_message(notice.into());
-            self.message_timer
-                .start(TimerMode::SingleShot, Duration::from_secs(2), move || {
-                    with_app(|app| {
-                        if app.panel.get_message().as_str() == notice {
-                            app.panel.set_message("".into());
-                        }
-                    });
-                });
+            self.show_toast(self.local("คัดลอกเส้นทางแล้ว", "Path copied"));
         } else {
             self.panel.set_message(
                 self.local("คัดลอกเส้นทางไม่สำเร็จ", "Could not copy path")
@@ -1900,45 +2387,6 @@ impl Application {
         self.save_preferences();
         self.sync_categories();
         self.filter(false, false);
-    }
-
-    fn recycle_item(&self, visible: i32) {
-        let Ok(visible) = usize::try_from(visible) else {
-            return;
-        };
-        let mut session = self.session.borrow_mut();
-        if !session.visibility.expanded
-            || self.panel.get_loading()
-            || self.panel.get_dialog() != 0
-            || session.opening.is_some()
-            || session.deleting.is_some()
-        {
-            return;
-        }
-        let Some(&index) = session.visible.get(visible) else {
-            return;
-        };
-        if session
-            .entries
-            .get(index)
-            .is_none_or(|entry| entry.file.path.is_none())
-        {
-            return;
-        }
-        session.request_serial = session.request_serial.wrapping_add(1);
-        let (request, generation) = (session.request_serial, session.generation);
-        native::lower_window(self.panel.window());
-        if self
-            .shell
-            .send(Command::DeleteToRecycleBin {
-                generation,
-                index,
-                request,
-            })
-            .is_ok()
-        {
-            session.deleting = Some(request);
-        }
     }
 
     fn edit_category(&self, id: i32) {
@@ -2339,8 +2787,7 @@ impl Application {
                     .chain(evicted_indices)
                     .filter_map(|entry_index| {
                         let slot = rendered_slice.iter().position(|&vis| vis == entry_index)?;
-                        let mut tile = session.entries[entry_index].tile.clone();
-                        tile.marked = session.selection.contains(&entry_index);
+                        let tile = rendered_tile_for(&session, entry_index);
                         Some((slot, tile))
                     })
                     .collect();
@@ -2368,28 +2815,79 @@ impl Application {
                     }
                 }
             }
-            Event::Deleted { request, result } => {
-                let mut session = self.session.borrow_mut();
-                if session.deleting != Some(request) {
-                    return;
-                }
-                session.deleting = None;
-                drop(session);
+            Event::Mutated { request, result } => {
+                let kind = {
+                    let mut session = self.session.borrow_mut();
+                    match session.mutating {
+                        Some((pending, kind)) if pending == request => {
+                            session.mutating = None;
+                            kind
+                        }
+                        _ => return,
+                    }
+                };
                 match result {
-                    Ok(()) => self.refresh(),
+                    Ok(()) => {
+                        if matches!(kind, MutationKind::Paste { cut: true }) {
+                            self.session.borrow_mut().cut_identities.clear();
+                        }
+                        if matches!(self.panel.get_dialog(), 6 | 7) {
+                            self.panel.invoke_close_dialog();
+                        }
+                        self.refresh();
+                    }
+                    Err(error) if error == "cancelled" => {
+                        if self.panel.get_dialog() == 7 {
+                            self.panel.invoke_close_dialog();
+                        }
+                        self.refresh();
+                    }
                     Err(error) => {
-                        eprintln!("Rust Space deleting Desktop item: {error}");
-                        self.panel.set_message(
-                            self.local(
-                                "ย้ายไปถังรีไซเคิลไม่สำเร็จ",
-                                "Could not move this item to the Recycle Bin",
-                            )
-                            .into(),
-                        );
+                        eprintln!("Rust Space Desktop operation ({kind:?}): {error}");
+                        let localized = match error.as_str() {
+                            "exists" | "empty" | "invalid" | "invalid_chars" | "trailing_dot"
+                            | "reserved" | "too_long" => self.localize_filename_error(&error),
+                            _ => match kind {
+                                MutationKind::Delete { permanent: false } => self.local(
+                                    "ย้ายไปถังรีไซเคิลไม่สำเร็จ",
+                                    "Could not move items to the Recycle Bin",
+                                ),
+                                MutationKind::Delete { permanent: true } => self.local(
+                                    "ลบรายการแบบถาวรไม่สำเร็จ",
+                                    "Could not permanently delete items",
+                                ),
+                                MutationKind::Rename => {
+                                    self.local("เปลี่ยนชื่อไม่สำเร็จ", "Could not rename item")
+                                }
+                                MutationKind::Paste { .. } => {
+                                    self.local("วางไฟล์ไม่สำเร็จ", "Could not paste files")
+                                }
+                                MutationKind::Create { is_folder: true } => {
+                                    self.local("สร้างโฟลเดอร์ไม่สำเร็จ", "Could not create folder")
+                                }
+                                MutationKind::Create { is_folder: false } => {
+                                    self.local("สร้างไฟล์ไม่สำเร็จ", "Could not create file")
+                                }
+                                MutationKind::EmptyRecycleBin => {
+                                    self.local("ล้างถังขยะไม่สำเร็จ", "Could not empty the Recycle Bin")
+                                }
+                            },
+                        };
+                        if matches!(self.panel.get_dialog(), 6 | 7) {
+                            self.panel.set_dialog_error(localized.into());
+                        } else {
+                            self.panel.set_message(localized.into());
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+impl Drop for Application {
+    fn drop(&mut self) {
+        self.watcher.borrow_mut().take();
     }
 }
 
@@ -2417,7 +2915,7 @@ fn native_event(event: native::Event) {
                     && app.panel.get_dialog() == 0
                     && !app.picker_open.get()
                     && session.visibility.expanded
-                    && session.deleting.is_none();
+                    && session.mutating.is_none();
                 drop(session);
                 if should_hide {
                     app.hide();
@@ -2575,5 +3073,19 @@ mod tests {
         assert!(folder_tile.is_folder);
         assert!(!folder_tile.is_exec);
         assert!(folder_tile.has_path);
+        assert!(!folder_tile.is_recycle_bin);
+        assert!(!folder_tile.cut);
+
+        let recycle = FileMeta::new(
+            "Recycle Bin".into(),
+            Some("::{645FF040-5081-101B-9F08-00AA002F954E}".into()),
+            None,
+            false,
+            0,
+            0,
+        );
+        let recycle_tile = build_tile(&recycle);
+        assert!(recycle_tile.is_recycle_bin);
+        assert!(!recycle_tile.has_path);
     }
 }

@@ -19,6 +19,7 @@ export struct SettingsDraft {
     icon-style: int,
     auto-hide-on-blur: bool,
     start-with-windows: bool,
+    double-click-open: bool,
 }
 
 export struct DesktopTile {
@@ -33,6 +34,85 @@ export struct DesktopTile {
     has-path: bool,
     is-folder: bool,
     is-exec: bool,
+    is-recycle-bin: bool,
+    cut: bool,
+}
+
+component ItemNameDialog inherits Rectangle {
+    in property <Palette> palette;
+    in property <bool> english;
+    in property <bool> motion: true;
+    in property <int> mode: 1;
+    in-out property <string> value;
+    in property <string> error;
+    callback submit(int, string);
+    callback cancel();
+    callback clear-error();
+
+    pure function tr(th: string, en: string) -> string { return english ? en : th; }
+
+    background: palette.panel;
+    border-radius: 20px;
+    border-width: 1px;
+    border-color: palette.ink.transparentize(0.88);
+    drop-shadow-blur: 20px;
+    drop-shadow-color: palette.shadow;
+    drop-shadow-offset-y: 8px;
+    init => { name-input.focus(); }
+
+    TouchArea { width: parent.width; height: parent.height; }
+
+    Text {
+        x: 20px; y: 16px; width: parent.width - 40px; height: 32px;
+        text: root.mode == 1 ? root.tr("เปลี่ยนชื่อ", "Rename")
+            : root.mode == 2 ? root.tr("โฟลเดอร์ใหม่", "New folder")
+            : root.tr("ไฟล์ข้อความใหม่", "New text file");
+        color: root.palette.ink; font-size: 19px * Typography.scale; font-weight: 700;
+        vertical-alignment: center; overflow: elide;
+    }
+    Rectangle {
+        x: 20px; y: 60px; width: parent.width - 40px; height: 42px;
+        background: root.palette.control; border-radius: 10px;
+        border-width: name-input.has-focus ? 1px : 0px;
+        border-color: root.palette.accent.transparentize(0.3);
+        Text {
+            x: 12px; y: 0px; width: parent.width - 24px; height: parent.height;
+            visible: name-input.text == "";
+            text: root.mode == 1 ? root.tr("ชื่อใหม่", "New name")
+                : root.mode == 2 ? root.tr("ชื่อโฟลเดอร์ใหม่", "New folder name")
+                : root.tr("เช่น notes.txt", "e.g. notes.txt");
+            color: root.palette.muted; vertical-alignment: center;
+            font-size: 14px * Typography.scale; overflow: elide;
+        }
+        name-input := TextInput {
+            x: 12px; y: 0px; width: parent.width - 24px; height: parent.height;
+            single-line: true; vertical-alignment: center; color: root.palette.ink;
+            text <=> root.value;
+            selection-background-color: root.palette.primary; selection-foreground-color: #ffffff;
+            accessible-label: root.mode == 1 ? root.tr("เปลี่ยนชื่อ", "Rename")
+                : root.mode == 2 ? root.tr("โฟลเดอร์ใหม่", "New folder")
+                : root.tr("ไฟล์ข้อความใหม่", "New text file");
+            font-size: 14px * Typography.scale;
+            edited => { root.clear-error(); }
+            accepted => { root.submit(root.mode, name-input.text); }
+        }
+    }
+    Text {
+        x: 20px; y: 110px; width: parent.width - 40px; height: 34px;
+        text: root.error; color: root.palette.error;
+        font-size: 12px * Typography.scale; wrap: word-wrap; vertical-alignment: center;
+    }
+    Action {
+        x: parent.width - 224px; y: 154px; width: 92px; height: 36px; label-size: 13;
+        text: root.tr("ยกเลิก", "Cancel"); palette: root.palette; motion: root.motion;
+        clicked => { root.cancel(); }
+    }
+    Action {
+        x: parent.width - 122px; y: 154px; width: 102px; height: 36px; label-size: 13;
+        text: root.mode == 1 ? root.tr("เปลี่ยนชื่อ", "Rename") : root.tr("สร้าง", "Create");
+        palette: root.palette; motion: root.motion; primary: true;
+        clicked => { root.submit(root.mode, name-input.text); }
+    }
 }
 
 export component Panel inherits Window {
@@ -67,6 +147,11 @@ export component Panel inherits Window {
     in property <int> sort-order;
     in property <bool> auto-hide-on-blur: true;
     in property <bool> start-with-windows: false;
+    in property <bool> double-click-open: true;
+    in property <bool> can-paste: false;
+    in-out property <int> item-dialog-mode;
+    in-out property <string> item-dialog-value;
+    in property <string> permanent-delete-label;
     in property <string> inspector-name;
     in property <image> original-icon;
     in property <image> adjusted-icon;
@@ -118,6 +203,7 @@ export component Panel inherits Window {
     private property <bool> draft-motion;
     private property <bool> draft-auto-hide-on-blur: true;
     private property <bool> draft-start-with-windows: false;
+    private property <bool> draft-double-click-open: true;
     private property <int> draft-font;
     private property <int> draft-text-scale;
     private property <int> draft-icon-style;
@@ -135,6 +221,9 @@ export component Panel inherits Window {
     private property <length> tile-menu-x;
     private property <length> tile-menu-y;
     private property <DesktopTile> tile-menu-tile;
+    private property <bool> empty-menu-open: false;
+    private property <length> empty-menu-x;
+    private property <length> empty-menu-y;
     private property <int> pending-delete-id: -1;
     private property <string> pending-delete-name;
     private property <string> hovered-detail;
@@ -172,6 +261,15 @@ export component Panel inherits Window {
     callback tile-action(int, string);
     callback delete-imported-wallpaper(int);
     callback search-in-all();
+    callback tile-clicked(int, bool);
+    callback empty-action(string);
+    callback submit-item-dialog(int, string);
+    callback confirm-permanent-delete();
+    callback copy-selected(bool);
+    callback paste-files();
+    callback delete-selected(bool);
+    callback open-rename-dialog(int);
+    callback check-clipboard();
 
     pure function tr(th: string, en: string) -> string { return display-english ? en : th; }
     animate sidebar-width { duration: animations ? 170ms : 0ms; easing: ease-out; }
@@ -190,12 +288,14 @@ export component Panel inherits Window {
     public function open-settings() {
         category-menu-id = -1;
         tile-menu-index = -1;
+        empty-menu-open = false;
         draft-theme = theme-index;
         draft-size = size-index;
         draft-english = english;
         draft-motion = motion-preference;
         draft-auto-hide-on-blur = auto-hide-on-blur;
         draft-start-with-windows = start-with-windows;
+        draft-double-click-open = double-click-open;
         draft-shortcut = shortcut;
         draft-font = font-choice;
         draft-text-scale = text-scale;
@@ -207,6 +307,7 @@ export component Panel inherits Window {
 
     function open-category-menu(id: int, name: string, manual: bool, y: length) {
         root.tile-menu-index = -1;
+        root.empty-menu-open = false;
         root.category-menu-id = id;
         root.category-menu-name = name;
         root.category-menu-manual = manual;
@@ -215,10 +316,20 @@ export component Panel inherits Window {
 
     function open-tile-menu(index: int, tile: DesktopTile, x: length, y: length) {
         root.category-menu-id = -1;
+        root.empty-menu-open = false;
         root.tile-menu-index = index;
         root.tile-menu-tile = tile;
         root.tile-menu-x = x;
         root.tile-menu-y = y;
+    }
+
+    function open-empty-menu(x: length, y: length) {
+        root.category-menu-id = -1;
+        root.tile-menu-index = -1;
+        root.check-clipboard();
+        root.empty-menu-x = x;
+        root.empty-menu-y = y;
+        root.empty-menu-open = true;
     }
 
     function open-selected-tile-menu() {
@@ -245,12 +356,14 @@ export component Panel inherits Window {
         if (!root.expanded) {
             root.category-menu-id = -1;
             root.tile-menu-index = -1;
+            root.empty-menu-open = false;
             root.hovered-detail = "";
         }
     }
     changed effective-scale => { Typography.scale = root.effective-scale; }
     changed active-category => {
         root.tile-menu-index = -1;
+        root.empty-menu-open = false;
         root.hovered-detail = "";
         if (root.animations && root.expanded) {
             root.reveal-grid = false;
@@ -288,7 +401,8 @@ export component Panel inherits Window {
         focus-on-tab-navigation: false;
         capture-key-pressed(event) => {
             if (event.text == Key.Escape) {
-                if (root.tile-menu-index >= 0) { root.tile-menu-index = -1; root.focus-search(); }
+                if (root.empty-menu-open) { root.empty-menu-open = false; root.focus-search(); }
+                else if (root.tile-menu-index >= 0) { root.tile-menu-index = -1; root.focus-search(); }
                 else if (root.category-menu-id >= 0) { root.category-menu-id = -1; root.focus-search(); }
                 else if (root.dialog != 0) { root.close-dialog(); }
                 else if (root.selection-mode) { root.selection-toggled(); }
@@ -300,11 +414,30 @@ export component Panel inherits Window {
                 root.open-settings();
                 return accept;
             }
-            if (root.dialog != 0 || root.category-menu-id >= 0 || root.tile-menu-index >= 0) {
+            if (root.dialog != 0 || root.category-menu-id >= 0 || root.tile-menu-index >= 0 || root.empty-menu-open) {
                 return reject;
+            }
+            if (event.modifiers.control && event.modifiers.shift && !event.modifiers.alt && (event.text == "n" || event.text == "N")) {
+                root.clear-dialog-error();
+                root.item-dialog-mode = 2;
+                root.item-dialog-value = "";
+                root.dialog = 6;
+                return accept;
             }
             if (event.modifiers.control && !event.modifiers.shift && !event.modifiers.alt) {
                 if (event.text == "f" || event.text == "F") { root.focus-search(); return accept; }
+                if ((event.text == "c" || event.text == "C") && (root.selected >= 0 || root.chosen-count > 0) && root.query == "") {
+                    root.copy-selected(false);
+                    return accept;
+                }
+                if ((event.text == "x" || event.text == "X") && (root.selected >= 0 || root.chosen-count > 0) && root.query == "") {
+                    root.copy-selected(true);
+                    return accept;
+                }
+                if ((event.text == "v" || event.text == "V") && root.query == "") {
+                    root.paste-files();
+                    return accept;
+                }
                 if (event.text == "1" && root.switch-category-slot(0)) { return accept; }
                 if (event.text == "2" && root.switch-category-slot(1)) { return accept; }
                 if (event.text == "3" && root.switch-category-slot(2)) { return accept; }
@@ -314,6 +447,14 @@ export component Panel inherits Window {
                 if (event.text == "7" && root.switch-category-slot(6)) { return accept; }
                 if (event.text == "8" && root.switch-category-slot(7)) { return accept; }
                 if (event.text == "9" && root.switch-category-slot(8)) { return accept; }
+            }
+            if (event.text == Key.F2 && !event.modifiers.control && !event.modifiers.shift && !event.modifiers.alt && root.selected >= 0) {
+                root.open-rename-dialog(root.selected);
+                return accept;
+            }
+            if (event.text == Key.Delete && !event.modifiers.control && !event.modifiers.alt && (root.selected >= 0 || root.chosen-count > 0) && (root.query == "" || !search-input.has-focus)) {
+                root.delete-selected(event.modifiers.shift);
+                return accept;
             }
             if (event.text == Key.F5 && !event.modifiers.control && !event.modifiers.shift && !event.modifiers.alt) {
                 root.refresh-desktop();
@@ -332,6 +473,15 @@ export component Panel inherits Window {
             if (event.text == Key.DownArrow) { root.navigate(3); return accept; }
             if (root.selected >= 0 && event.text == Key.LeftArrow) { root.navigate(0); return accept; }
             if (root.selected >= 0 && event.text == Key.RightArrow) { root.navigate(1); return accept; }
+            return reject;
+        }
+        key-pressed(event) => {
+            if (root.dialog == 0 && root.category-menu-id < 0 && root.tile-menu-index < 0 && !root.empty-menu-open
+                && !event.modifiers.control && !event.modifiers.shift && !event.modifiers.alt
+                && event.text == Key.Return) {
+                if (root.selected >= 0) { root.activate(root.selected); return accept; }
+                if (root.query != "" && root.tile-count > 0) { root.activate(0); return accept; }
+            }
             return reject;
         }
 
@@ -401,7 +551,10 @@ export component Panel inherits Window {
                     selection-background-color: root.palette.primary; selection-foreground-color: #ffffff;
                     accessible-label: root.tr("ค้นหาใน Desktop", "Search Desktop");
                     edited => { root.search-changed(); }
-                    accepted => { if (root.tile-count > 0) { root.activate(max(0, root.selected)); } }
+                    accepted => {
+                        if (root.selected >= 0) { root.activate(root.selected); }
+                        else if (root.query != "" && root.tile-count > 0) { root.activate(0); }
+                    }
                 }
                 if root.query != "" : Action {
                     x: parent.width - 37px; y: 5px; width: 33px; height: 33px;
@@ -642,6 +795,23 @@ export component Panel inherits Window {
                 interactive: root.dialog == 0;
                 visible: root.tile-count > 0;
 
+                TouchArea {
+                    x: 0px; y: 0px;
+                    width: parent.width;
+                    height: max(parent.height, parent.content-height);
+                    enabled: root.dialog == 0;
+                    clicked => {
+                        if (!root.selection-mode && root.double-click-open) {
+                            root.tile-clicked(-1, false);
+                        }
+                    }
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right && !root.selection-mode) {
+                            root.open-empty-menu(scroller.x + self.mouse-x, scroller.y + scroller.content-y + self.mouse-y);
+                        }
+                    }
+                }
+
                 for item[slot] in root.tiles : Rectangle {
                     property <int> index: root.tile-start + slot;
                     property <length> cell: parent.width / root.columns;
@@ -650,6 +820,7 @@ export component Panel inherits Window {
                     y: floor(index / root.columns) * root.row-height;
                     width: max(1px, round(cell / 1px) * 1px - 8px); height: root.row-height - 10px;
                     border-radius: 13px;
+                    opacity: item.cut ? 0.52 : 1;
                     background: item.marked || focused ? root.palette.selection : pointer.has-hover ? root.palette.hover : transparent;
                     border-width: focused ? 1px : 0px; border-color: root.palette.accent;
                     animate background { duration: root.animations ? 125ms : 0ms; easing: ease-out; }
@@ -684,6 +855,7 @@ export component Panel inherits Window {
                         }
                     }
                     pointer := TouchArea {
+                        private property <bool> ctrl-down: false;
                         enabled: root.dialog == 0;
                         mouse-cursor: MouseCursor.pointer;
                         changed has-hover => {
@@ -693,8 +865,22 @@ export component Panel inherits Window {
                                 root.hovered-detail = "";
                             }
                         }
-                        clicked => { root.activate(index); }
+                        clicked => {
+                            if (root.selection-mode || !root.double-click-open) {
+                                root.activate(index);
+                            } else {
+                                root.tile-clicked(index, self.ctrl-down);
+                            }
+                        }
+                        double-clicked => {
+                            if (!root.selection-mode && root.double-click-open) {
+                                root.activate(index);
+                            }
+                        }
                         pointer-event(event) => {
+                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                                self.ctrl-down = event.modifiers.control;
+                            }
                             if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right && !root.selection-mode) {
                                 let tx = scroller.x + parent.x + self.mouse-x;
                                 let ty = scroller.y + parent.y + scroller.content-y + self.mouse-y;
@@ -710,31 +896,43 @@ export component Panel inherits Window {
                 content-y <=> scroller.content-y;
             }
 
-            if root.tile-count == 0 : VerticalLayout {
+            if root.tile-count == 0 : Rectangle {
                 x: root.workspace-x; y: root.grid-y;
                 width: root.grid-width; height: max(1px, parent.height - root.grid-y - 43px);
-                alignment: center; spacing: 12px;
-                Text {
-                    text: root.loading ? root.tr("กำลังอ่าน Desktop…", "Reading Desktop…")
-                        : root.load-failed ? root.tr("อ่านรายการ Desktop ไม่สำเร็จ", "Desktop is unavailable")
-                        : root.query != "" ? root.tr("ไม่พบรายการที่ตรงกับคำค้น", "No matching items")
-                        : root.tr("ยังไม่มีรายการในหมวดนี้", "No items in this category");
-                    color: root.palette.muted; font-size: 16px * Typography.scale; horizontal-alignment: center; overflow: elide;
-                }
-                if root.load-failed : HorizontalLayout {
-                    alignment: center;
-                    Action {
-                        width: 112px; height: 36px; palette: root.palette; motion: root.animations;
-                        text: root.tr("ลองใหม่", "Retry"); enabled: root.dialog == 0;
-                        clicked => { root.retry(); }
+                TouchArea {
+                    width: parent.width; height: parent.height;
+                    enabled: root.dialog == 0;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right && !root.selection-mode) {
+                            root.open-empty-menu(parent.x + self.mouse-x, parent.y + self.mouse-y);
+                        }
                     }
                 }
-                if root.query != "" && root.active-category != 0 && !root.loading && !root.load-failed : HorizontalLayout {
-                    alignment: center;
-                    Action {
-                        width: 168px; height: 36px; palette: root.palette; motion: root.animations;
-                        text: root.tr("ค้นหาในทั้งหมด", "Search in All"); enabled: root.dialog == 0;
-                        clicked => { root.search-in-all(); }
+                VerticalLayout {
+                    width: parent.width; height: parent.height;
+                    alignment: center; spacing: 12px;
+                    Text {
+                        text: root.loading ? root.tr("กำลังอ่าน Desktop…", "Reading Desktop…")
+                            : root.load-failed ? root.tr("อ่านรายการ Desktop ไม่สำเร็จ", "Desktop is unavailable")
+                            : root.query != "" ? root.tr("ไม่พบรายการที่ตรงกับคำค้น", "No matching items")
+                            : root.tr("ยังไม่มีรายการในหมวดนี้", "No items in this category");
+                        color: root.palette.muted; font-size: 16px * Typography.scale; horizontal-alignment: center; overflow: elide;
+                    }
+                    if root.load-failed : HorizontalLayout {
+                        alignment: center;
+                        Action {
+                            width: 112px; height: 36px; palette: root.palette; motion: root.animations;
+                            text: root.tr("ลองใหม่", "Retry"); enabled: root.dialog == 0;
+                            clicked => { root.retry(); }
+                        }
+                    }
+                    if root.query != "" && root.active-category != 0 && !root.loading && !root.load-failed : HorizontalLayout {
+                        alignment: center;
+                        Action {
+                            width: 168px; height: 36px; palette: root.palette; motion: root.animations;
+                            text: root.tr("ค้นหาในทั้งหมด", "Search in All"); enabled: root.dialog == 0;
+                            clicked => { root.search-in-all(); }
+                        }
                     }
                 }
             }
@@ -784,6 +982,95 @@ export component Panel inherits Window {
                 }
             }
 
+            if root.empty-menu-open && root.dialog == 0 : Rectangle {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                TouchArea {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    clicked => { root.empty-menu-open = false; root.focus-search(); }
+                }
+                Rectangle {
+                    width: min(264px, max(1px, parent.width - 16px));
+                    height: empty-menu-layout.preferred-height;
+                    x: clamp(root.empty-menu-x, 8px, max(8px, parent.width - self.width - 8px));
+                    y: clamp(root.empty-menu-y, 8px, max(8px, parent.height - self.height - 8px));
+                    border-radius: 12px; background: root.palette.panel;
+                    border-width: 1px; border-color: root.palette.ink.transparentize(0.86);
+                    drop-shadow-color: root.palette.shadow; drop-shadow-blur: 18px; drop-shadow-offset-y: 6px;
+
+                    TouchArea { width: parent.width; height: parent.height; }
+
+                    empty-menu-layout := VerticalLayout {
+                        padding: 5px; spacing: 2px;
+
+                        Action {
+                            height: 34px; label-size: 13; align-start: true;
+                            text: root.tr("โฟลเดอร์ใหม่ (Ctrl+Shift+N)", "New folder (Ctrl+Shift+N)");
+                            drawing: Icons.folder-plus; icon-size: 16px;
+                            quiet: true; palette: root.palette; motion: root.animations;
+                            clicked => {
+                                root.empty-menu-open = false;
+                                root.empty-action("new-folder");
+                            }
+                        }
+                        Action {
+                            height: 34px; label-size: 13; align-start: true;
+                            text: root.tr("ไฟล์ข้อความใหม่", "New text file");
+                            drawing: Icons.file-plus; icon-size: 16px;
+                            quiet: true; palette: root.palette; motion: root.animations;
+                            clicked => {
+                                root.empty-menu-open = false;
+                                root.empty-action("new-file");
+                            }
+                        }
+                        Rectangle {
+                            height: 5px;
+                            Rectangle {
+                                x: 6px; y: 2px; width: parent.width - 12px; height: 1px;
+                                background: root.palette.ink.transparentize(0.90);
+                            }
+                        }
+                        Action {
+                            height: 34px; label-size: 13; align-start: true;
+                            text: root.tr("วาง (Ctrl+V)", "Paste (Ctrl+V)");
+                            drawing: Icons.paste; icon-size: 16px;
+                            enabled: root.can-paste;
+                            quiet: true; palette: root.palette; motion: root.animations;
+                            clicked => {
+                                root.empty-menu-open = false;
+                                root.empty-action("paste");
+                            }
+                        }
+                        Rectangle {
+                            height: 5px;
+                            Rectangle {
+                                x: 6px; y: 2px; width: parent.width - 12px; height: 1px;
+                                background: root.palette.ink.transparentize(0.90);
+                            }
+                        }
+                        Action {
+                            height: 34px; label-size: 13; align-start: true;
+                            text: root.tr("รีเฟรช (F5)", "Refresh (F5)");
+                            drawing: Icons.refresh; icon-size: 16px;
+                            quiet: true; palette: root.palette; motion: root.animations;
+                            clicked => {
+                                root.empty-menu-open = false;
+                                root.empty-action("refresh");
+                            }
+                        }
+                        Action {
+                            height: 34px; label-size: 13; align-start: true;
+                            text: root.tr("เปิด Desktop ใน Explorer", "Open Desktop in Explorer");
+                            drawing: Icons.folder-open; icon-size: 16px;
+                            quiet: true; palette: root.palette; motion: root.animations;
+                            clicked => {
+                                root.empty-menu-open = false;
+                                root.empty-action("open-desktop");
+                            }
+                        }
+                    }
+                }
+            }
+
             if root.tile-menu-index >= 0 && root.dialog == 0 : Rectangle {
                 x: 0px; y: 0px; width: parent.width; height: parent.height;
                 TouchArea {
@@ -805,7 +1092,7 @@ export component Panel inherits Window {
                         padding: 5px; spacing: 2px;
 
                         Action {
-                            height: 34px; label-size: 13; align-start: true;
+                            height: 32px; label-size: 13; align-start: true;
                             text: root.tr("เปิด", "Open"); drawing: Icons.expand; icon-size: 16px;
                             quiet: true; palette: root.palette; motion: root.animations;
                             clicked => {
@@ -815,7 +1102,7 @@ export component Panel inherits Window {
                             }
                         }
                         if root.tile-menu-tile.is-exec : Action {
-                            height: 34px; label-size: 13; align-start: true;
+                            height: 32px; label-size: 13; align-start: true;
                             text: root.tr("เรียกใช้ในฐานะผู้ดูแล", "Run as administrator"); drawing: Icons.shield; icon-size: 16px;
                             quiet: true; palette: root.palette; motion: root.animations;
                             clicked => {
@@ -824,8 +1111,45 @@ export component Panel inherits Window {
                                 root.tile-action(idx, "runas");
                             }
                         }
+                        if root.tile-menu-tile.has-path : Rectangle {
+                            height: 5px;
+                            Rectangle {
+                                x: 6px; y: 2px; width: parent.width - 12px; height: 1px;
+                                background: root.palette.ink.transparentize(0.90);
+                            }
+                        }
                         if root.tile-menu-tile.has-path : Action {
-                            height: 34px; label-size: 13; align-start: true;
+                            height: 32px; label-size: 13; align-start: true;
+                            text: root.tr("ตัด (Ctrl+X)", "Cut (Ctrl+X)"); drawing: Icons.scissors; icon-size: 16px;
+                            quiet: true; palette: root.palette; motion: root.animations;
+                            clicked => {
+                                let idx = root.tile-menu-index;
+                                root.tile-menu-index = -1;
+                                root.tile-action(idx, "cut");
+                            }
+                        }
+                        if root.tile-menu-tile.has-path : Action {
+                            height: 32px; label-size: 13; align-start: true;
+                            text: root.tr("คัดลอก (Ctrl+C)", "Copy (Ctrl+C)"); drawing: Icons.copy; icon-size: 16px;
+                            quiet: true; palette: root.palette; motion: root.animations;
+                            clicked => {
+                                let idx = root.tile-menu-index;
+                                root.tile-menu-index = -1;
+                                root.tile-action(idx, "copy");
+                            }
+                        }
+                        if root.tile-menu-tile.has-path : Action {
+                            height: 32px; label-size: 13; align-start: true;
+                            text: root.tr("เปลี่ยนชื่อ (F2)", "Rename (F2)"); drawing: Icons.edit; icon-size: 16px;
+                            quiet: true; palette: root.palette; motion: root.animations;
+                            clicked => {
+                                let idx = root.tile-menu-index;
+                                root.tile-menu-index = -1;
+                                root.open-rename-dialog(idx);
+                            }
+                        }
+                        if root.tile-menu-tile.has-path : Action {
+                            height: 32px; label-size: 13; align-start: true;
                             text: root.tr("เปิดตำแหน่งไฟล์", "Open file location"); drawing: Icons.folder-open; icon-size: 16px;
                             quiet: true; palette: root.palette; motion: root.animations;
                             clicked => {
@@ -835,7 +1159,7 @@ export component Panel inherits Window {
                             }
                         }
                         if root.tile-menu-tile.has-path : Action {
-                            height: 34px; label-size: 13; align-start: true;
+                            height: 32px; label-size: 13; align-start: true;
                             text: root.tr("คัดลอกเส้นทาง", "Copy path"); drawing: Icons.copy; icon-size: 16px;
                             quiet: true; palette: root.palette; motion: root.animations;
                             clicked => {
@@ -852,7 +1176,7 @@ export component Panel inherits Window {
                             }
                         }
                         Action {
-                            height: 34px; label-size: 13; align-start: true;
+                            height: 32px; label-size: 13; align-start: true;
                             text: root.tr("เพิ่มเข้าหมวด", "Add to category"); drawing: Icons.plus; icon-size: 16px;
                             quiet: true; palette: root.palette; motion: root.animations;
                             clicked => {
@@ -862,7 +1186,7 @@ export component Panel inherits Window {
                             }
                         }
                         if root.can-move : Action {
-                            height: 34px; label-size: 13; align-start: true;
+                            height: 32px; label-size: 13; align-start: true;
                             text: root.tr("นำออกจากหมวด", "Remove from category"); drawing: Icons.minus; icon-size: 16px;
                             quiet: true; palette: root.palette; motion: root.animations;
                             clicked => {
@@ -872,7 +1196,7 @@ export component Panel inherits Window {
                             }
                         }
                         Action {
-                            height: 34px; label-size: 13; align-start: true;
+                            height: 32px; label-size: 13; align-start: true;
                             text: root.tr("คุณสมบัติ", "Properties"); drawing: Icons.info; icon-size: 16px;
                             quiet: true; palette: root.palette; motion: root.animations;
                             clicked => {
@@ -882,7 +1206,7 @@ export component Panel inherits Window {
                             }
                         }
                         if root.tile-menu-tile.has-icon && (root.icon-style == 1 || root.tile-menu-tile.kind == TileKind.shell) : Action {
-                            height: 34px; label-size: 13; align-start: true;
+                            height: 32px; label-size: 13; align-start: true;
                             text: root.tr("ปรับไอคอน", "Adjust icon"); drawing: Icons.appearance; icon-size: 16px;
                             quiet: true; palette: root.palette; motion: root.animations;
                             clicked => {
@@ -891,15 +1215,25 @@ export component Panel inherits Window {
                                 root.tile-action(idx, "inspect-icon");
                             }
                         }
-                        if root.tile-menu-tile.has-path : Rectangle {
+                        if root.tile-menu-tile.has-path || root.tile-menu-tile.is-recycle-bin : Rectangle {
                             height: 5px;
                             Rectangle {
                                 x: 6px; y: 2px; width: parent.width - 12px; height: 1px;
                                 background: root.palette.ink.transparentize(0.90);
                             }
                         }
+                        if root.tile-menu-tile.is-recycle-bin : Action {
+                            height: 32px; label-size: 13; align-start: true;
+                            text: root.tr("ล้างถังขยะ", "Empty Recycle Bin"); drawing: Icons.trash; icon-size: 16px;
+                            quiet: true; destructive: true; palette: root.palette; motion: root.animations;
+                            clicked => {
+                                let idx = root.tile-menu-index;
+                                root.tile-menu-index = -1;
+                                root.tile-action(idx, "empty-recycle-bin");
+                            }
+                        }
                         if root.tile-menu-tile.has-path : Action {
-                            height: 34px; label-size: 13; align-start: true;
+                            height: 32px; label-size: 13; align-start: true;
                             text: root.tr("ย้ายไปถังรีไซเคิล", "Delete to Recycle Bin"); drawing: Icons.trash; icon-size: 16px;
                             quiet: true; destructive: true; palette: root.palette; motion: root.animations;
                             clicked => {
@@ -987,6 +1321,7 @@ export component Panel inherits Window {
                     panel-size <=> root.draft-size; motion <=> root.draft-motion;
                     auto-hide-on-blur <=> root.draft-auto-hide-on-blur;
                     start-with-windows <=> root.draft-start-with-windows;
+                    double-click-open <=> root.draft-double-click-open;
                     shortcut <=> root.draft-shortcut; font-choice <=> root.draft-font;
                     text-scale <=> root.draft-text-scale; icon-style <=> root.draft-icon-style;
                     artwork <=> root.draft-artwork;
@@ -1007,7 +1342,8 @@ export component Panel inherits Window {
                             motion: root.draft-motion, shortcut: root.draft-shortcut, font: root.draft-font,
                             artwork: root.draft-artwork, text-scale: root.draft-text-scale, icon-style: root.draft-icon-style,
                             auto-hide-on-blur: root.draft-auto-hide-on-blur,
-                            start-with-windows: root.draft-start-with-windows
+                            start-with-windows: root.draft-start-with-windows,
+                            double-click-open: root.draft-double-click-open
                         });
                     }
                 }
@@ -1125,6 +1461,51 @@ export component Panel inherits Window {
                         x: parent.width - 110px; y: 208px; width: 92px; height: 36px; label-size: 13;
                         text: root.tr("ปิด", "Close"); palette: root.palette; motion: root.animations; primary: true;
                         clicked => { root.close-dialog(); }
+                    }
+                }
+                if root.dialog == 6 : ItemNameDialog {
+                    width: min(444px, max(1px, parent.width - 20px)); height: 210px;
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    palette: root.palette; english: root.english; motion: root.animations;
+                    mode: root.item-dialog-mode; value <=> root.item-dialog-value;
+                    error: root.dialog-error;
+                    clear-error => { root.clear-dialog-error(); }
+                    cancel => { root.close-dialog(); }
+                    submit(mode, value) => { root.submit-item-dialog(mode, value); }
+                }
+                if root.dialog == 7 : Rectangle {
+                    width: min(444px, max(1px, parent.width - 20px)); height: 204px;
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    background: root.palette.panel; border-radius: 20px;
+                    border-width: 1px; border-color: root.palette.ink.transparentize(0.88);
+                    drop-shadow-blur: 20px; drop-shadow-color: root.palette.shadow; drop-shadow-offset-y: 8px;
+                    TouchArea { width: parent.width; height: parent.height; }
+                    Text {
+                        x: 20px; y: 16px; width: parent.width - 40px; height: 36px;
+                        text: root.tr("ลบถาวรโดยไม่ลงถังขยะ", "Delete permanently?");
+                        color: root.palette.ink; font-size: 19px * Typography.scale; font-weight: 700;
+                        vertical-alignment: center; overflow: elide;
+                    }
+                    Text {
+                        x: 20px; y: 58px; width: parent.width - 40px; height: 54px;
+                        text: root.permanent-delete-label;
+                        color: root.palette.muted; font-size: 14px * Typography.scale; wrap: word-wrap;
+                    }
+                    Text {
+                        x: 20px; y: 112px; width: parent.width - 40px; height: 28px;
+                        text: root.dialog-error; color: root.palette.error;
+                        font-size: 12px * Typography.scale; wrap: word-wrap;
+                    }
+                    Action {
+                        x: parent.width - 252px; y: 150px; width: 92px; height: 36px; label-size: 13;
+                        text: root.tr("ยกเลิก", "Cancel"); palette: root.palette; motion: root.animations;
+                        clicked => { root.close-dialog(); }
+                    }
+                    Action {
+                        x: parent.width - 150px; y: 150px; width: 130px; height: 36px; label-size: 13;
+                        text: root.tr("ลบถาวร", "Delete permanently"); palette: root.palette; motion: root.animations;
+                        destructive: true;
+                        clicked => { root.confirm-permanent-delete(); }
                     }
                 }
             }

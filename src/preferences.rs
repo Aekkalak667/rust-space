@@ -96,6 +96,8 @@ pub(crate) struct Preferences {
     pub(crate) sort_order: i32,
     #[serde(default)]
     pub(crate) start_with_windows: bool,
+    #[serde(default = "default_true")]
+    pub(crate) double_click_open: bool,
     pub(crate) hotkey: String,
     pub(crate) font: i32,
     pub(crate) text_scale: i32,
@@ -118,6 +120,7 @@ impl Default for Preferences {
             auto_hide_on_blur: true,
             sort_order: 0,
             start_with_windows: false,
+            double_click_open: true,
             hotkey: Hotkey::default().to_string(),
             font: 0,
             text_scale: 0,
@@ -209,6 +212,7 @@ mod tests {
         assert!(settings.auto_hide_on_blur);
         assert_eq!(settings.sort_order, 0);
         assert!(!settings.start_with_windows);
+        assert!(settings.double_click_open);
     }
 
     #[test]
@@ -217,6 +221,7 @@ mod tests {
             auto_hide_on_blur: false,
             sort_order: 2,
             start_with_windows: true,
+            double_click_open: false,
             ..Default::default()
         };
         settings
@@ -229,6 +234,7 @@ mod tests {
         assert!(!restored.auto_hide_on_blur);
         assert_eq!(restored.sort_order, 2);
         assert!(restored.start_with_windows);
+        assert!(!restored.double_click_open);
     }
 
     #[test]
@@ -243,6 +249,7 @@ mod tests {
         assert!(restored.auto_hide_on_blur);
         assert_eq!(restored.sort_order, 0);
         assert!(!restored.start_with_windows);
+        assert!(restored.double_click_open);
     }
 
     #[test]

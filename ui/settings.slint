@@ -15,6 +15,7 @@ export component SettingsSheet inherits Rectangle {
     in-out property <bool> motion;
     in-out property <bool> auto-hide-on-blur: true;
     in-out property <bool> start-with-windows: false;
+    in-out property <bool> double-click-open: true;
     in-out property <string> shortcut;
     in-out property <int> font-choice;
     in-out property <int> text-scale;
@@ -100,7 +101,7 @@ export component SettingsSheet inherits Rectangle {
         width: max(1px, parent.width - self.x - 34px);
         height: max(1px, parent.height - self.y - 68px);
         content-width: self.width;
-        content-height: max(self.height, [146px, 466px + root.choice-height, 166px, 464px, root.gallery-height][root.section]);
+        content-height: max(self.height, [146px, 466px + root.choice-height, 166px, 562px, root.gallery-height][root.section]);
         interactive: true;
 
         Text {
@@ -260,6 +261,25 @@ export component SettingsSheet inherits Rectangle {
             y: 42px; width: parent.width; height: 88px;
             border-radius: 12px; background: root.palette.sidebar;
             Text {
+                x: 12px; y: 9px; text: root.tr("เปิดรายการด้วย", "Open items with");
+                color: root.palette.ink; font-size: 15px * Typography.scale; font-weight: 600;
+            }
+            for title[index] in [
+                root.tr("ดับเบิลคลิก (แบบ Desktop)", "Double-click (Desktop)"),
+                root.tr("คลิกเดียว (แบบ Launcher)", "Single-click (Launcher)")
+            ] : Action {
+                x: 10px + index * (parent.width - 18px) / 2; y: 39px;
+                width: (parent.width - 27px) / 2; height: 37px;
+                active: root.double-click-open == (index == 0);
+                text: title; label-size: 13; palette: root.palette; motion: root.animations;
+                clicked => { root.double-click-open = index == 0; }
+            }
+        }
+
+        if root.section == 3 : Rectangle {
+            y: 140px; width: parent.width; height: 88px;
+            border-radius: 12px; background: root.palette.sidebar;
+            Text {
                 x: 12px; y: 9px; text: root.tr("โมชั่น", "Motion");
                 color: root.palette.ink; font-size: 15px * Typography.scale; font-weight: 600;
             }
@@ -273,7 +293,7 @@ export component SettingsSheet inherits Rectangle {
         }
 
         if root.section == 3 : Rectangle {
-            y: 140px; width: parent.width; height: 88px;
+            y: 238px; width: parent.width; height: 88px;
             border-radius: 12px; background: root.palette.sidebar;
             Text {
                 x: 12px; y: 9px; text: root.tr("ซ่อนเมื่อคลิกนอกแผง", "Auto-hide on focus loss");
@@ -289,7 +309,7 @@ export component SettingsSheet inherits Rectangle {
         }
 
         if root.section == 3 : Rectangle {
-            y: 238px; width: parent.width; height: 88px;
+            y: 336px; width: parent.width; height: 88px;
             border-radius: 12px; background: root.palette.sidebar;
             Text {
                 x: 12px; y: 9px; text: root.tr("เริ่มพร้อม Windows", "Start with Windows");
@@ -305,7 +325,7 @@ export component SettingsSheet inherits Rectangle {
         }
 
         if root.section == 3 : Rectangle {
-            y: 338px; width: parent.width; height: 112px;
+            y: 436px; width: parent.width; height: 112px;
             Text {
                 x: 0px; y: 0px; width: parent.width; height: 22px;
                 text: root.tr("คีย์ลัดเปิดและซ่อน", "Show and hide shortcut");
@@ -463,6 +483,7 @@ export component SettingsSheet inherits Rectangle {
         clicked => {
             root.english = false; root.theme = 0; root.panel-size = 1;
             root.motion = true; root.auto-hide-on-blur = true; root.start-with-windows = false;
+            root.double-click-open = true;
             root.shortcut = "Ctrl+Alt+Space";
             root.font-choice = 0; root.text-scale = 0; root.icon-style = 0; root.artwork = -1;
             root.clear-error(); root.preview-theme(0);

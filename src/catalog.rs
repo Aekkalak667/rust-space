@@ -252,7 +252,10 @@ pub(crate) struct FileMeta {
     pub(crate) size_bytes: u64,
     pub(crate) folder: bool,
     pub(crate) is_script: bool,
+    pub(crate) is_recycle_bin: bool,
 }
+
+const RECYCLE_BIN_CLSID: &str = "{645FF040-5081-101B-9F08-00AA002F954E}";
 
 impl FileMeta {
     pub(crate) fn new(
@@ -271,6 +274,9 @@ impl FileMeta {
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         let is_script = !folder && SCRIPT_EXTENSIONS.contains(&extension.as_str());
+        let is_recycle_bin = identity
+            .as_deref()
+            .is_some_and(|id| id.to_ascii_uppercase().contains(RECYCLE_BIN_CLSID));
         let searchable = normalized(&name);
         Self {
             name,
@@ -282,6 +288,7 @@ impl FileMeta {
             size_bytes,
             folder,
             is_script,
+            is_recycle_bin,
         }
     }
 
@@ -343,6 +350,7 @@ impl FileMeta {
             kind,
             swatch,
             badge: badge.into(),
+            is_recycle_bin: self.is_recycle_bin,
             ..Default::default()
         }
     }
@@ -761,5 +769,30 @@ mod tests {
         // 3: Date modified newest first, tie-break by Name
         sort_indices(&entries, &mut indices, 3);
         assert_eq!(indices, vec![2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn detects_recycle_bin_clsid_case_insensitively() {
+        let bin = FileMeta::new(
+            "Recycle Bin".into(),
+            Some("::{645ff040-5081-101b-9f08-00aa002f954e}".into()),
+            None,
+            false,
+            0,
+            0,
+        );
+        assert!(bin.is_recycle_bin);
+        assert!(bin.tile().is_recycle_bin);
+
+        let other = FileMeta::new(
+            "This PC".into(),
+            Some("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".into()),
+            None,
+            false,
+            0,
+            0,
+        );
+        assert!(!other.is_recycle_bin);
+        assert!(!other.tile().is_recycle_bin);
     }
 }
