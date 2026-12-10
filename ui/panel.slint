@@ -273,6 +273,7 @@ export component Panel inherits Window {
     callback delete-selected(bool);
     callback open-rename-dialog(int);
     callback check-clipboard();
+    callback start-drag(int);
 
     pure function tr(th: string, en: string) -> string { return display-english ? en : th; }
     animate sidebar-width { duration: animations ? 170ms : 0ms; easing: ease-out; }
@@ -797,6 +798,7 @@ export component Panel inherits Window {
                 content-width: self.width;
                 content-height: max(self.height, ceil(root.tile-count / root.columns) * root.row-height);
                 interactive: root.dialog == 0;
+                mouse-drag-pan-enabled: false;
                 visible: root.tile-count > 0;
 
                 TouchArea {
@@ -860,6 +862,10 @@ export component Panel inherits Window {
                     }
                     pointer := TouchArea {
                         private property <bool> ctrl-down: false;
+                        private property <bool> left-down: false;
+                        private property <bool> drag-started: false;
+                        private property <length> press-x: 0px;
+                        private property <length> press-y: 0px;
                         enabled: root.dialog == 0;
                         mouse-cursor: MouseCursor.pointer;
                         changed has-hover => {
@@ -870,6 +876,10 @@ export component Panel inherits Window {
                             }
                         }
                         clicked => {
+                            if (self.drag-started) {
+                                self.drag-started = false;
+                                return;
+                            }
                             if (root.selection-mode || !root.double-click-open) {
                                 root.activate(index);
                             } else {
@@ -877,13 +887,33 @@ export component Panel inherits Window {
                             }
                         }
                         double-clicked => {
-                            if (!root.selection-mode && root.double-click-open) {
+                            if (!self.drag-started && !root.selection-mode && root.double-click-open) {
                                 root.activate(index);
+                            }
+                        }
+                        moved => {
+                            if (self.left-down && !self.drag-started && !root.selection-mode) {
+                                if (abs(self.mouse-x - self.press-x) >= 8px || abs(self.mouse-y - self.press-y) >= 8px) {
+                                    self.drag-started = true;
+                                    self.left-down = false;
+                                    root.start-drag(index);
+                                }
                             }
                         }
                         pointer-event(event) => {
                             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
                                 self.ctrl-down = event.modifiers.control;
+                                self.left-down = true;
+                                self.drag-started = false;
+                                self.press-x = self.mouse-x;
+                                self.press-y = self.mouse-y;
+                            }
+                            if (event.kind == PointerEventKind.cancel) {
+                                self.left-down = false;
+                                self.drag-started = false;
+                            }
+                            if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                                self.left-down = false;
                             }
                             if (event.kind == PointerEventKind.up && event.button == PointerEventButton.right && !root.selection-mode) {
                                 if (event.modifiers.shift) {

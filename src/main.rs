@@ -14,7 +14,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, VecDeque},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{Arc, mpsc::Sender},
     time::Duration,
@@ -158,6 +158,8 @@ struct Session {
     opening: Option<u64>,
     mutating: Option<(u64, MutationKind)>,
     native_menu: Option<u64>,
+    dragging: Option<u64>,
+    pending_drop_category: Option<(i32, Vec<String>)>,
     cut_identities: BTreeSet<String>,
     pending_rename_index: Option<usize>,
     pending_permanent_delete: Vec<usize>,
@@ -191,6 +193,7 @@ struct Application {
     viewport_pending: Cell<bool>,
     picker_open: Cell<bool>,
     native_menu_open: Cell<bool>,
+    drag_active: Cell<bool>,
     focus_hook_attached: Cell<bool>,
     previewed_theme: Cell<i32>,
     previewed_imported: Cell<i32>,
@@ -390,6 +393,7 @@ impl Application {
             viewport_pending: Cell::new(false),
             picker_open: Cell::new(false),
             native_menu_open: Cell::new(false),
+            drag_active: Cell::new(false),
             focus_hook_attached: Cell::new(false),
             previewed_theme: Cell::new(0),
             previewed_imported: Cell::new(-1),
@@ -438,6 +442,8 @@ impl Application {
             .on_open_rename_dialog(|index| with_app(|app| app.open_rename_dialog(index)));
         self.panel
             .on_check_clipboard(|| with_app(Self::check_clipboard));
+        self.panel
+            .on_start_drag(|index| with_app(|app| app.start_drag(index)));
         self.panel
             .on_inspect_icon(|index| with_app(|app| app.inspect_icon(index)));
         self.panel
@@ -1963,6 +1969,158 @@ impl Application {
         }
     }
 
+    fn start_drag(&self, visible: i32) {
+        if self.drag_active.get() || self.native_menu_open.get() || self.picker_open.get() {
+            return;
+        }
+        let indices = self.target_entry_indices(visible);
+        if indices.is_empty() {
+            return;
+        }
+        let mut session = self.session.borrow_mut();
+        if !session.visibility.expanded
+            || self.panel.get_loading()
+            || self.panel.get_dialog() != 0
+            || session.opening.is_some()
+            || session.mutating.is_some()
+            || session.native_menu.is_some()
+            || session.dragging.is_some()
+        {
+            return;
+        }
+        session.request_serial = session.request_serial.wrapping_add(1);
+        let (request, generation) = (session.request_serial, session.generation);
+        self.drag_active.set(true);
+        session.dragging = Some(request);
+        drop(session);
+        native::release_capture();
+        native::lower_window(self.panel.window());
+        if self
+            .shell
+            .send(Command::StartDrag {
+                generation,
+                indices,
+                request,
+            })
+            .is_err()
+        {
+            self.drag_active.set(false);
+            self.session.borrow_mut().dragging = None;
+        }
+    }
+
+    fn add_identities_to_manual_category(&self, category_id: i32, identities: &[String]) -> bool {
+        if identities.is_empty() {
+            return false;
+        }
+        let added_any = {
+            let mut preferences = self.preferences.borrow_mut();
+            let Some(category) = preferences
+                .categories
+                .iter_mut()
+                .find(|category| category.id == category_id && category.is_manual())
+            else {
+                return false;
+            };
+            let mut changed = false;
+            for identity in identities {
+                if category.add(identity) {
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if added_any {
+            self.save_preferences();
+            self.sync_categories();
+        }
+        added_any
+    }
+
+    fn files_dropped(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() || self.drag_active.get() {
+            return;
+        }
+        let (expanded, active_category, busy) = {
+            let session = self.session.borrow();
+            (
+                session.visibility.expanded,
+                session.category,
+                session.opening.is_some() || session.mutating.is_some(),
+            )
+        };
+        if !expanded || self.panel.get_dialog() != 0 || busy {
+            return;
+        }
+        let user_desktop = native::user_desktop_dir();
+        let mut desktop_dirs = Vec::new();
+        if let Some(dir) = &user_desktop {
+            desktop_dirs.push(dir.clone());
+        }
+        if let Some(dir) = native::public_desktop_dir() {
+            desktop_dirs.push(dir);
+        }
+        let (on_desktop, external) = partition_dropped_paths(paths, &desktop_dirs);
+        let manual_category = self
+            .preferences
+            .borrow()
+            .categories
+            .iter()
+            .any(|category| category.id == active_category && category.is_manual())
+            .then_some(active_category);
+
+        let mut added_local = false;
+        if let Some(category_id) = manual_category
+            && !on_desktop.is_empty()
+        {
+            let local_identities: Vec<String> = on_desktop
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            added_local = self.add_identities_to_manual_category(category_id, &local_identities);
+        }
+
+        if external.is_empty() {
+            if added_local {
+                self.filter(false, false);
+                self.show_toast(self.local("เพิ่มลงในหมวดแล้ว", "Added to category"));
+            }
+            return;
+        }
+
+        let pending_category_identities = manual_category.and_then(|category_id| {
+            let desktop_dir = user_desktop.as_ref()?;
+            let expected: Vec<String> = external
+                .iter()
+                .filter_map(|path| path.file_name().map(|name| desktop_dir.join(name)))
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            (!expected.is_empty()).then_some((category_id, expected))
+        });
+
+        let mut session = self.session.borrow_mut();
+        if session.mutating.is_some() {
+            return;
+        }
+        session.request_serial = session.request_serial.wrapping_add(1);
+        let request = session.request_serial;
+        session.pending_drop_category = pending_category_identities;
+        native::lower_window(self.panel.window());
+        if self
+            .shell
+            .send(Command::PasteFiles {
+                sources: external,
+                cut: false,
+                request,
+            })
+            .is_ok()
+        {
+            session.mutating = Some((request, MutationKind::Paste { cut: false }));
+        } else {
+            session.pending_drop_category = None;
+        }
+    }
+
     fn toggle_desktop_icons(&self) {
         let next = {
             let mut preferences = self.preferences.borrow_mut();
@@ -2889,12 +3047,12 @@ impl Application {
                 }
             }
             Event::Mutated { request, result } => {
-                let kind = {
+                let (kind, pending_drop) = {
                     let mut session = self.session.borrow_mut();
                     match session.mutating {
                         Some((pending, kind)) if pending == request => {
                             session.mutating = None;
-                            kind
+                            (kind, session.pending_drop_category.take())
                         }
                         _ => return,
                     }
@@ -2903,6 +3061,10 @@ impl Application {
                     Ok(()) => {
                         if matches!(kind, MutationKind::Paste { cut: true }) {
                             self.session.borrow_mut().cut_identities.clear();
+                        }
+                        if let Some((category_id, identities)) = pending_drop {
+                            let _ =
+                                self.add_identities_to_manual_category(category_id, &identities);
                         }
                         if matches!(self.panel.get_dialog(), 6 | 7) {
                             self.panel.invoke_close_dialog();
@@ -2988,8 +3150,63 @@ impl Application {
                     }
                 }
             }
+            Event::DragFinished { request, moved } => {
+                let matched = {
+                    let mut session = self.session.borrow_mut();
+                    if session.dragging == Some(request) {
+                        session.dragging = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !matched {
+                    return;
+                }
+                self.drag_active.set(false);
+                if moved {
+                    self.refresh();
+                }
+            }
         }
     }
+}
+
+fn normalize_dir_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    stripped.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+}
+
+fn partition_dropped_paths(
+    paths: Vec<PathBuf>,
+    desktop_dirs: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let dir_keys: Vec<String> = desktop_dirs
+        .iter()
+        .map(|dir| normalize_dir_key(dir))
+        .collect();
+    let mut on_desktop = Vec::new();
+    let mut external = Vec::new();
+    for path in paths {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let self_key = normalize_dir_key(&path);
+        if dir_keys.contains(&self_key) {
+            continue;
+        }
+        let is_on_desktop = path
+            .parent()
+            .map(normalize_dir_key)
+            .is_some_and(|parent| dir_keys.contains(&parent));
+        if is_on_desktop {
+            on_desktop.push(path);
+        } else {
+            external.push(path);
+        }
+    }
+    (on_desktop, external)
 }
 
 impl Drop for Application {
@@ -3022,6 +3239,7 @@ fn native_event(event: native::Event) {
                     && app.panel.get_dialog() == 0
                     && !app.picker_open.get()
                     && !app.native_menu_open.get()
+                    && !app.drag_active.get()
                     && session.visibility.expanded
                     && session.mutating.is_none();
                 drop(session);
@@ -3035,6 +3253,7 @@ fn native_event(event: native::Event) {
             }
             native::Event::Refresh => app.refresh(),
             native::Event::ToggleDesktopIcons => app.toggle_desktop_icons(),
+            native::Event::FilesDropped(paths) => app.files_dropped(paths),
             native::Event::Quit => {
                 let _ = slint::quit_event_loop();
             }
@@ -3203,5 +3422,35 @@ mod tests {
         let recycle_tile = build_tile(&recycle);
         assert!(recycle_tile.is_recycle_bin);
         assert!(!recycle_tile.has_path);
+    }
+
+    #[test]
+    fn partition_dropped_paths_separates_desktop_from_external_case_insensitively() {
+        let desktop_dirs = vec![
+            PathBuf::from(r"C:\Users\Alice\Desktop"),
+            PathBuf::from(r"C:\Users\Public\Desktop\"),
+        ];
+        let dropped = vec![
+            PathBuf::from(r"c:\users\alice\desktop\Notes.txt"),
+            PathBuf::from(r"\\?\C:\Users\Public\Desktop\App.lnk"),
+            PathBuf::from(r"C:\Users\Alice\Downloads\report.pdf"),
+            PathBuf::from(r"C:\Users\Alice\Desktop\SubFolder\nested.txt"),
+            PathBuf::from(r"C:\Users\Alice\Desktop"),
+        ];
+        let (on_desktop, external) = partition_dropped_paths(dropped, &desktop_dirs);
+        assert_eq!(
+            on_desktop,
+            vec![
+                PathBuf::from(r"c:\users\alice\desktop\Notes.txt"),
+                PathBuf::from(r"\\?\C:\Users\Public\Desktop\App.lnk"),
+            ]
+        );
+        assert_eq!(
+            external,
+            vec![
+                PathBuf::from(r"C:\Users\Alice\Downloads\report.pdf"),
+                PathBuf::from(r"C:\Users\Alice\Desktop\SubFolder\nested.txt"),
+            ]
+        );
     }
 }

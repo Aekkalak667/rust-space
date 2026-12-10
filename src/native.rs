@@ -34,6 +34,7 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows::Win32::System::Ole::RevokeDragDrop;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
@@ -48,15 +49,17 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, UnregisterHotKey,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    DROPFILES, DragQueryFileW, FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_PublicDesktop,
-    FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog,
-    GetScaleFactorForMonitor, HDROP, IFileOpenDialog, KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE,
-    NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SHGetKnownFolderPath, SIGDN_FILESYSPATH,
-    Shell_NotifyIconW, ShellExecuteW,
+    DROPFILES, DragAcceptFiles, DragFinish, DragQueryFileW, FOLDERID_Desktop,
+    FOLDERID_LocalAppData, FOLDERID_PublicDesktop, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST,
+    FOS_FORCEFILESYSTEM, FileOpenDialog, GetScaleFactorForMonitor, HDROP, IFileOpenDialog,
+    KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SHGetKnownFolderPath,
+    SIGDN_FILESYSPATH, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Error, GUID, HRESULT, HSTRING, PCWSTR, PWSTR, Result, w};
@@ -85,7 +88,7 @@ const CF_HDROP: u32 = 15;
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Event {
     Toggle,
     Show,
@@ -95,6 +98,7 @@ pub(crate) enum Event {
     OpenSettings,
     Refresh,
     ToggleDesktopIcons,
+    FilesDropped(Vec<PathBuf>),
 }
 
 struct HostState {
@@ -632,6 +636,20 @@ unsafe extern "system" fn panel_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_DROPFILES {
+        let hdrop = HDROP(wparam.0 as _);
+        let paths = extract_dropped_files(hdrop);
+        unsafe {
+            DragFinish(hdrop);
+        }
+        if !paths.is_empty() {
+            let send = HOST.with_borrow(|state| state.as_ref().map(|s| s.send));
+            if let Some(send) = send {
+                send(Event::FilesDropped(paths));
+            }
+        }
+        return LRESULT(0);
+    }
     if message == WM_ACTIVATE && (wparam.0 & 0xffff) == WA_INACTIVE as usize {
         let send = HOST.with_borrow(|state| state.as_ref().map(|s| s.send));
         if let Some(send) = send {
@@ -678,8 +696,19 @@ pub(crate) fn attach_focus_loss_hook(window: &slint::Window) {
         if previous != 0 {
             let prev_proc: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(previous) };
             *slot = Some((hwnd, prev_proc));
+            unsafe {
+                // Revoke winit's default OLE drop target so Explorer delivers WM_DROPFILES directly.
+                let _ = RevokeDragDrop(hwnd);
+                DragAcceptFiles(hwnd, true);
+            }
         }
     });
+}
+
+pub(crate) fn release_capture() {
+    unsafe {
+        let _ = ReleaseCapture();
+    }
 }
 
 pub(crate) fn lower_window(window: &slint::Window) {
@@ -1297,16 +1326,10 @@ pub(crate) fn clipboard_has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP).is_ok() }
 }
 
-pub(crate) fn read_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
-    if !clipboard_has_files() {
-        return None;
-    }
-    let _clipboard = open_clipboard_with_retry()?;
-    let handle = unsafe { GetClipboardData(CF_HDROP).ok()? };
-    let hdrop = HDROP(handle.0);
+fn extract_dropped_files(hdrop: HDROP) -> Vec<PathBuf> {
     let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
     if count == 0 {
-        return None;
+        return Vec::new();
     }
     let mut files = Vec::with_capacity(count as usize);
     for index in 0..count {
@@ -1323,6 +1346,16 @@ pub(crate) fn read_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
             }
         }
     }
+    files
+}
+
+pub(crate) fn read_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
+    if !clipboard_has_files() {
+        return None;
+    }
+    let _clipboard = open_clipboard_with_retry()?;
+    let handle = unsafe { GetClipboardData(CF_HDROP).ok()? };
+    let files = extract_dropped_files(HDROP(handle.0));
     if files.is_empty() {
         return None;
     }

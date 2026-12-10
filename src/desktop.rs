@@ -11,29 +11,36 @@ use std::time::UNIX_EPOCH;
 
 use image::{DynamicImage, GenericImageView, ImageDecoder, ImageReader, Limits};
 use windows::Win32::Foundation::{
-    E_FAIL, E_OUTOFMEMORY, E_UNEXPECTED, ERROR_CANCELLED, HANDLE, HWND, LPARAM, LRESULT, POINT,
-    SIZE, WPARAM,
+    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_FAIL, E_NOINTERFACE,
+    E_OUTOFMEMORY, E_POINTER, E_UNEXPECTED, ERROR_CANCELLED, HANDLE, HWND, LPARAM, LRESULT, POINT,
+    S_OK, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider,
+    CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree, IDataObject, IServiceProvider,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
+use windows::Win32::System::Ole::{
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
+    IDropSource, IDropSource_Vtbl, OleInitialize, OleUninitialize,
+};
+use windows::Win32::System::SystemServices::{
+    MK_LBUTTON, MODIFIERKEYS_FLAGS, SFGAO_FOLDER, SFGAO_STREAM,
+};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX,
-    CSIDL_DESKTOP, FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, IContextMenu, IContextMenu2, IContextMenu3,
-    IEnumIDList, IFolderView, ILCombine, IPersistFolder2, IShellBrowser, IShellFolder, IShellItem,
-    IShellItemImageFactory, IShellWindows, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST,
-    SEE_MASK_UNICODE, SHBindToParent, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHCreateItemFromIDList,
+    BHID_DataObject, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE,
+    CMINVOKECOMMANDINFOEX, CSIDL_DESKTOP, FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, IContextMenu, IContextMenu2,
+    IContextMenu3, IEnumIDList, IFolderView, ILCombine, IPersistFolder2, IShellBrowser,
+    IShellFolder, IShellItem, IShellItemImageFactory, IShellWindows, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE, SHBindToParent, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS,
+    SHCreateDataObject, SHCreateItemFromIDList, SHCreateShellItemArrayFromIDLists,
     SHELLEXECUTEINFOW, SHEmptyRecycleBinW, SHFILEOPSTRUCTW, SHFileOperationW, SHGetDesktopFolder,
     SHGetNameFromIDList, SHOpenFolderAndSelectItems, SID_STopLevelBrowser, SIGDN,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK,
@@ -48,7 +55,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{Error, HRESULT, Interface, PCSTR, PCWSTR, Result, w};
+use windows::core::{
+    BOOL, Error, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCSTR, PCWSTR, Result, w,
+};
 
 use crate::catalog::FileMeta;
 use crate::icon_treatment::{
@@ -123,6 +132,11 @@ pub(crate) enum Command {
         extended: bool,
         request: u64,
     },
+    StartDrag {
+        generation: u64,
+        indices: Vec<usize>,
+        request: u64,
+    },
 }
 
 pub(crate) enum Event {
@@ -149,6 +163,10 @@ pub(crate) enum Event {
         request: u64,
         invoked: bool,
         result: std::result::Result<(), String>,
+    },
+    DragFinished {
+        request: u64,
+        moved: bool,
     },
 }
 
@@ -337,6 +355,14 @@ pub(crate) fn start(send_event: impl Fn(Event) + Send + 'static) -> std::io::Res
                             result,
                         });
                     }
+                    Ok(Command::StartDrag {
+                        generation: revision,
+                        indices,
+                        request,
+                    }) => {
+                        let moved = start_drag(&ids, generation, revision, &indices);
+                        send_event(Event::DragFinished { request, moved });
+                    }
                     Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break,
                     Err(TryRecvError::Empty) => {
                         if let Some(request) = pending.pop_front() {
@@ -394,7 +420,7 @@ struct Apartment;
 impl Apartment {
     fn initialize() -> Result<Self> {
         unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+            OleInitialize(None)?;
         }
         Ok(Self)
     }
@@ -402,8 +428,82 @@ impl Apartment {
 
 impl Drop for Apartment {
     fn drop(&mut self) {
-        unsafe { CoUninitialize() };
+        unsafe { OleUninitialize() };
     }
+}
+
+#[repr(C)]
+struct StaticDropSource {
+    vtable: *const IDropSource_Vtbl,
+}
+
+// SAFETY: The static COM object has no mutable state; all vtable methods are stateless.
+unsafe impl Sync for StaticDropSource {}
+
+static DROP_SOURCE_VTBL: IDropSource_Vtbl = IDropSource_Vtbl {
+    base__: IUnknown_Vtbl {
+        QueryInterface: drop_source_query_interface,
+        AddRef: drop_source_add_ref,
+        Release: drop_source_release,
+    },
+    QueryContinueDrag: drop_source_query_continue,
+    GiveFeedback: drop_source_give_feedback,
+};
+
+static STATIC_DROP_SOURCE: StaticDropSource = StaticDropSource {
+    vtable: &DROP_SOURCE_VTBL,
+};
+
+unsafe extern "system" fn drop_source_query_interface(
+    this: *mut std::ffi::c_void,
+    riid: *const GUID,
+    ppv: *mut *mut std::ffi::c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    if !riid.is_null() && unsafe { *riid == IUnknown::IID || *riid == IDropSource::IID } {
+        unsafe { *ppv = this };
+        S_OK
+    } else {
+        unsafe { *ppv = std::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn drop_source_add_ref(_this: *mut std::ffi::c_void) -> u32 {
+    1
+}
+
+unsafe extern "system" fn drop_source_release(_this: *mut std::ffi::c_void) -> u32 {
+    1
+}
+
+unsafe extern "system" fn drop_source_query_continue(
+    _this: *mut std::ffi::c_void,
+    escape_pressed: BOOL,
+    key_state: MODIFIERKEYS_FLAGS,
+) -> HRESULT {
+    if escape_pressed.as_bool() {
+        DRAGDROP_S_CANCEL
+    } else if (key_state.0 & MK_LBUTTON.0) == 0 {
+        DRAGDROP_S_DROP
+    } else {
+        S_OK
+    }
+}
+
+unsafe extern "system" fn drop_source_give_feedback(
+    _this: *mut std::ffi::c_void,
+    _effect: DROPEFFECT,
+) -> HRESULT {
+    DRAGDROP_S_USEDEFAULTCURSORS
+}
+
+fn static_drop_source() -> IDropSource {
+    // SAFETY: `STATIC_DROP_SOURCE` lives for `'static`, starts with a valid `IDropSource_Vtbl`,
+    // and uses no-op AddRef/Release so dropping the `IDropSource` wrapper is always valid.
+    unsafe { IDropSource::from_raw(&STATIC_DROP_SOURCE as *const StaticDropSource as *mut _) }
 }
 
 fn pump_messages() {
@@ -1005,6 +1105,72 @@ fn show_native_context_menu(pidl: &Pidl, extended: bool) -> Result<bool> {
     }
 }
 
+fn create_data_object(pidls: &[*const ITEMIDLIST]) -> Result<IDataObject> {
+    if pidls.is_empty() {
+        return Err(Error::from_hresult(E_FAIL));
+    }
+    unsafe {
+        if let Ok(array) = SHCreateShellItemArrayFromIDLists(pidls)
+            && let Ok(data_object) = array.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)
+        {
+            return Ok(data_object);
+        }
+        if let Ok(data_object) =
+            SHCreateDataObject::<Option<&IDataObject>, IDataObject>(None, Some(pidls), None)
+        {
+            return Ok(data_object);
+        }
+        let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        let parent: IShellFolder = SHBindToParent(pidls[0], Some(&mut child_pidl))?;
+        if child_pidl.is_null() {
+            return Err(Error::from_hresult(E_FAIL));
+        }
+        let child_slice = [child_pidl as *const ITEMIDLIST];
+        parent.GetUIObjectOf(HWND::default(), &child_slice, None)
+    }
+}
+
+fn start_drag(ids: &[WorkerItem], generation: u64, expected: u64, indices: &[usize]) -> bool {
+    if generation != expected {
+        return false;
+    }
+    let mut pidls = Vec::new();
+    let mut seen = Vec::new();
+    for &index in indices {
+        if seen.contains(&index) {
+            continue;
+        }
+        seen.push(index);
+        if let Some(item) = ids.get(index) {
+            pidls.push(item.id.as_ptr());
+        }
+    }
+    if pidls.is_empty() {
+        return false;
+    }
+    let Ok(data_object) = create_data_object(&pidls) else {
+        return false;
+    };
+    let drop_source = static_drop_source();
+    let host_window = NativeMenuWindow::create().ok();
+    if let Some(host) = &host_window {
+        unsafe {
+            let _ = SetForegroundWindow(host.hwnd);
+        }
+    }
+    let mut effect = DROPEFFECT_NONE;
+    let hr = unsafe {
+        DoDragDrop(
+            &data_object,
+            &drop_source,
+            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+            &mut effect,
+        )
+    };
+    drop(host_window);
+    hr == DRAGDROP_S_DROP && effect == DROPEFFECT_MOVE
+}
+
 struct IconBitmap(HBITMAP);
 
 impl Drop for IconBitmap {
@@ -1584,5 +1750,47 @@ mod tests {
                 "expected Windows Shell context menu to contain items"
             );
         }
+    }
+
+    #[test]
+    fn drag_source_query_continue_and_feedback_return_expected_hresults() {
+        use super::{IUnknown, Interface};
+        let source = super::static_drop_source();
+        assert!(source.cast::<IUnknown>().is_ok());
+        assert!(source.cast::<super::IDropSource>().is_ok());
+        assert!(source.cast::<super::IShellFolder>().is_err());
+        unsafe {
+            assert_eq!(
+                source.QueryContinueDrag(true, super::MK_LBUTTON),
+                super::DRAGDROP_S_CANCEL
+            );
+            assert_eq!(
+                source.QueryContinueDrag(false, super::MODIFIERKEYS_FLAGS(0)),
+                super::DRAGDROP_S_DROP
+            );
+            assert_eq!(
+                source.QueryContinueDrag(false, super::MK_LBUTTON),
+                super::S_OK
+            );
+            assert_eq!(
+                source.GiveFeedback(super::DROPEFFECT_COPY),
+                super::DRAGDROP_S_USEDEFAULTCURSORS
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Explorer in the current Windows session"]
+    fn creates_ole_data_object_for_desktop_items() {
+        let _apartment = super::Apartment::initialize().expect("initialize OLE STA");
+        let entries = super::read_desktop().expect("enumerate Desktop entries");
+        let pidls: Vec<*const super::ITEMIDLIST> = entries
+            .iter()
+            .take(2)
+            .map(|entry| entry.id.as_ptr())
+            .collect();
+        assert!(!pidls.is_empty(), "expected at least one Desktop item");
+        let _data_object =
+            super::create_data_object(&pidls).expect("create IDataObject for Desktop PIDLs");
     }
 }
