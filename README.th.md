@@ -66,25 +66,27 @@
 
 ดาวน์โหลด **`RustSpace-x64.msi`** (และ `RustSpace-x64.msi.sha256` สำหรับตรวจความถูกต้อง) จากหน้า [GitHub Releases](https://github.com/Aekkalak667/rust-space/releases/latest) แล้วดับเบิลคลิกเพื่อเปิดหน้าต่างติดตั้งภาษาอังกฤษ (**Rust Space Setup**)
 
-หน้าต่างติดตั้งจะติ๊กตัวเลือกแนะนำ 2 รายการไว้ให้ตั้งแต่เริ่มต้น (สามารถเอาเครื่องหมายออกได้ก่อนกดติดตั้ง):
+หน้าต่างติดตั้งจะติ๊กตัวเลือกเริ่มต้นไว้ 3 รายการ (สามารถเอาเครื่องหมายออกได้ก่อนกดติดตั้ง):
 - **Start Rust Space with Windows (Recommended)** — เปิดทำงานเงียบๆ ใน System Tray (`--background`) เมื่อเข้าสู่ระบบ Windows
 - **Hide Windows desktop icons while Rust Space is running (Recommended)** — ซ่อนไอคอนหน้าจอ Windows ขณะ Rust Space ทำงาน และคืนค่าอัตโนมัติเมื่อปิดแอปหรือถอนการติดตั้ง
+- **Create a Desktop shortcut** — สร้างไอคอนทางลัด **Rust Space** บนหน้าจอ Desktop
 
-โปรแกรมติดตั้งเฉพาะบัญชี Windows ปัจจุบันที่ `%LOCALAPPDATA%\Programs\RustSpace` และสร้างทางลัดใน Start Menu ส่วนค่าตั้งค่าและภาพวอลเปเปอร์ที่นำเข้าจะเก็บไว้ที่ `%LOCALAPPDATA%\RustSpace`
+โปรแกรมติดตั้งเฉพาะบัญชี Windows ปัจจุบันที่ `%LOCALAPPDATA%\Programs\RustSpace` และสร้างทางลัดใน Start Menu รวมถึงบน Desktop (ตามค่าเริ่มต้น) ส่วนค่าตั้งค่าและภาพวอลเปเปอร์ที่นำเข้าจะเก็บไว้ที่ `%LOCALAPPDATA%\RustSpace`
 
 ### วิธีที่ 2: ติดตั้งแบบเงียบผ่านบรรทัดคำสั่ง (Silent CLI)
 
 ```powershell
-# ติดตั้งแบบเงียบพร้อมตัวเลือกแนะนำเริ่มต้น
+# ติดตั้งแบบเงียบพร้อมตัวเลือกเริ่มต้นทั้งหมด
 msiexec.exe /i "RustSpace-x64.msi" /qn /norestart
 
 # ติดตั้งแบบเงียบโดยปิดตัวเลือกเริ่มต้น
-msiexec.exe /i "RustSpace-x64.msi" START_WITH_WINDOWS=0 HIDE_DESKTOP_ICONS=0 /qn /norestart
+msiexec.exe /i "RustSpace-x64.msi" START_WITH_WINDOWS=0 HIDE_DESKTOP_ICONS=0 CREATE_DESKTOP_SHORTCUT=0 /qn /norestart
 ```
 
 พารามิเตอร์ MSI ที่รองรับ:
 - `START_WITH_WINDOWS=0` — ไม่เปิดโปรแกรมอัตโนมัติพร้อม Windows
 - `HIDE_DESKTOP_ICONS=0` — ไม่ซ่อนไอคอนหน้าจอ Windows โดยอัตโนมัติ
+- `CREATE_DESKTOP_SHORTCUT=0` — ไม่สร้างไอคอนทางลัดบนหน้าจอ Desktop
 - `LAUNCH_ON_EXIT=0` — ไม่เปิด Rust Space ทันทีหลังติดตั้งแบบโต้ตอบเสร็จ
 
 ### ตรวจสอบค่า SHA-256 (PowerShell)

@@ -66,25 +66,27 @@ Built in native **Rust** with **Slint** and **Win32 Shell APIs**, Rust Space run
 
 Download **`RustSpace-x64.msi`** (and optionally `RustSpace-x64.msi.sha256`) from [GitHub Releases](https://github.com/Aekkalak667/rust-space/releases/latest) and double-click it to launch the English **Rust Space Setup** wizard.
 
-The wizard pre-selects two recommended options by default (both can be unchecked before installing):
+The wizard pre-selects three options by default (any can be unchecked before installing):
 - **Start Rust Space with Windows (Recommended)** — starts quietly in the system tray (`--background`) on Windows sign-in.
 - **Hide Windows desktop icons while Rust Space is running (Recommended)** — hides desktop icons while active and restores them automatically on exit or uninstall.
+- **Create a Desktop shortcut** — adds a **Rust Space** shortcut icon on your Windows Desktop.
 
-Rust Space installs per-user to `%LOCALAPPDATA%\Programs\RustSpace` and adds a **Rust Space** Start Menu shortcut. User preferences and imported wallpapers are stored in `%LOCALAPPDATA%\RustSpace`.
+Rust Space installs per-user to `%LOCALAPPDATA%\Programs\RustSpace` and adds **Rust Space** shortcuts in the Start Menu and (by default) on the Desktop. User preferences and imported wallpapers are stored in `%LOCALAPPDATA%\RustSpace`.
 
 ### Option 2: Silent CLI Installation
 
 ```powershell
-# Default silent install (includes Recommended startup & desktop-icon options)
+# Default silent install (includes Recommended startup, desktop-icon, and Desktop shortcut options)
 msiexec.exe /i "RustSpace-x64.msi" /qn /norestart
 
 # Silent install with optional defaults disabled
-msiexec.exe /i "RustSpace-x64.msi" START_WITH_WINDOWS=0 HIDE_DESKTOP_ICONS=0 /qn /norestart
+msiexec.exe /i "RustSpace-x64.msi" START_WITH_WINDOWS=0 HIDE_DESKTOP_ICONS=0 CREATE_DESKTOP_SHORTCUT=0 /qn /norestart
 ```
 
 Available MSI properties:
 - `START_WITH_WINDOWS=0` — disable launching on Windows sign-in.
 - `HIDE_DESKTOP_ICONS=0` — keep Windows desktop icons visible by default.
+- `CREATE_DESKTOP_SHORTCUT=0` — skip creating the Desktop shortcut icon.
 - `LAUNCH_ON_EXIT=0` — skip launching Rust Space at the end of interactive setup.
 
 ### Verify Checksum (PowerShell)

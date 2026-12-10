@@ -8,6 +8,7 @@
     <Property Id="ARPPRODUCTICON" Value="RustSpaceIcon" />
     <Property Id="START_WITH_WINDOWS" Value="1" Secure="yes" />
     <Property Id="HIDE_DESKTOP_ICONS" Value="1" Secure="yes" />
+    <Property Id="CREATE_DESKTOP_SHORTCUT" Value="1" Secure="yes" />
     <Property Id="LAUNCH_ON_EXIT" Value="1" Secure="yes" />
     <Property Id="DefaultUIFont" Value="DlgFont8" />
     <Property Id="ErrorDialog" Value="ErrorDlg" />
@@ -65,6 +66,16 @@
       </Directory>
     </StandardDirectory>
 
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="RustSpaceDesktopShortcut" Guid="6c09586c-caa9-4655-b314-dbad71b83982"
+                 Condition='CREATE_DESKTOP_SHORTCUT = "1"'>
+        <Shortcut Id="RustSpaceDesktopLink" Name="Rust Space" Target="[INSTALLFOLDER]rust-space.exe"
+                  WorkingDirectory="INSTALLFOLDER" Icon="RustSpaceIcon" />
+        <RegistryValue Root="HKCU" Key="Software\Rust Space\Installer" Name="DesktopShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
     <!--
       Normalize CLI overrides like START_WITH_WINDOWS=0 for interactive CheckBox controls,
       which treat any non-empty MSI property value as checked.
@@ -73,6 +84,8 @@
                  Condition='START_WITH_WINDOWS = "0"' />
     <SetProperty Id="HIDE_DESKTOP_ICONS" Value="" Sequence="ui" Before="WelcomeDlg"
                  Condition='HIDE_DESKTOP_ICONS = "0"' />
+    <SetProperty Id="CREATE_DESKTOP_SHORTCUT" Value="" Sequence="ui" Before="WelcomeDlg"
+                 Condition='CREATE_DESKTOP_SHORTCUT = "0"' />
     <SetProperty Id="LAUNCH_ON_EXIT" Value="" Sequence="ui" Before="WelcomeDlg"
                  Condition='LAUNCH_ON_EXIT = "0"' />
 
@@ -116,14 +129,14 @@
       <ProgressText Action="CostFinalize" Message="Finalizing installation layout..." />
       <ProgressText Action="InstallValidate" Message="Validating installation..." />
       <ProgressText Action="InstallFiles" Message="Copying Rust Space files..." />
-      <ProgressText Action="CreateShortcuts" Message="Creating Start Menu shortcut..." />
+      <ProgressText Action="CreateShortcuts" Message="Creating shortcuts..." />
       <ProgressText Action="WriteRegistryValues" Message="Saving setup preferences..." />
-      <ProgressText Action="RemoveShortcuts" Message="Removing Start Menu shortcut..." />
+      <ProgressText Action="RemoveShortcuts" Message="Removing shortcuts..." />
       <ProgressText Action="RemoveRegistryValues" Message="Cleaning up registry entries..." />
       <ProgressText Action="RemoveFiles" Message="Removing Rust Space files..." />
       <ProgressText Action="PublishProduct" Message="Registering Rust Space..." />
 
-      <Dialog Id="WelcomeDlg" Width="370" Height="270" Title="Rust Space Setup">
+      <Dialog Id="WelcomeDlg" Width="370" Height="290" Title="Rust Space Setup">
         <Control Id="BannerTitle" Type="Text" X="20" Y="10" Width="330" Height="18" Transparent="yes" NoPrefix="yes"
                  Text="{\DlgTitleFont}Rust Space Setup" />
         <Control Id="BannerSubtitle" Type="Text" X="20" Y="27" Width="330" Height="14" Transparent="yes" NoPrefix="yes"
@@ -145,14 +158,18 @@
         <Control Id="HideDesktopIconsNote" Type="Text" X="38" Y="148" Width="312" Height="28" NoPrefix="yes"
                  Text="Your Windows desktop icons are automatically restored whenever you exit or uninstall Rust Space." />
 
-        <Control Id="InstallLocationLabel" Type="Text" X="20" Y="196" Width="330" Height="22" NoPrefix="yes"
+        <Control Id="CreateDesktopShortcutCheck" Type="CheckBox" X="24" Y="184" Width="326" Height="18"
+                 Property="CREATE_DESKTOP_SHORTCUT" CheckBoxValue="1"
+                 Text="Create a Desktop shortcut" />
+
+        <Control Id="InstallLocationLabel" Type="Text" X="20" Y="216" Width="330" Height="22" NoPrefix="yes"
                  Text="Install location: %LOCALAPPDATA%\Programs\RustSpace" />
 
-        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
-        <Control Id="InstallButton" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="Install">
+        <Control Id="BottomLine" Type="Line" X="0" Y="254" Width="370" Height="0" />
+        <Control Id="InstallButton" Type="PushButton" X="236" Y="263" Width="56" Height="17" Default="yes" Text="Install">
           <Publish Event="EndDialog" Value="Return" />
         </Control>
-        <Control Id="CancelButton" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+        <Control Id="CancelButton" Type="PushButton" X="304" Y="263" Width="56" Height="17" Cancel="yes" Text="Cancel">
           <Publish Event="SpawnDialog" Value="CancelDlg" />
         </Control>
       </Dialog>
@@ -173,7 +190,7 @@
           <Publish Event="EndDialog" Value="Return" />
         </Control>
         <Control Id="RepairDesc" Type="Text" X="144" Y="105" Width="206" Height="26" NoPrefix="yes"
-                 Text="Reinstall Rust Space files and Start Menu shortcut." />
+                 Text="Reinstall Rust Space files and shortcuts." />
 
         <Control Id="UninstallButton" Type="PushButton" X="24" Y="142" Width="110" Height="20" Text="Uninstall">
           <Publish Event="Remove" Value="ALL" />
@@ -334,6 +351,7 @@
       <ComponentRef Id="RustSpaceHideIconsOn" />
       <ComponentRef Id="RustSpaceHideIconsOff" />
       <ComponentRef Id="RustSpaceStartMenu" />
+      <ComponentRef Id="RustSpaceDesktopShortcut" />
     </Feature>
   </Package>
 </Wix>
