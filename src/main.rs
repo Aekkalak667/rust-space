@@ -302,14 +302,15 @@ struct Application {
     host_hwnd: isize,
     ipc: native::PanelIpc,
     hibernate_timer: Timer,
+    native_sync_timer: Timer,
     icon_debounce_timer: Timer,
     message_timer: Timer,
     last_blur_hide: Cell<Option<Instant>>,
+    pending_present_bounds: Cell<Option<panel_model::Rect>>,
     viewport_pending: Cell<bool>,
     picker_open: Cell<bool>,
     native_menu_open: Cell<bool>,
     drag_active: Cell<bool>,
-    focus_hook_attached: Cell<bool>,
     previewed_theme: Cell<i32>,
     previewed_imported: Cell<i32>,
     preview_generation: Cell<u64>,
@@ -516,14 +517,15 @@ impl Application {
             host_hwnd,
             ipc,
             hibernate_timer: Timer::default(),
+            native_sync_timer: Timer::default(),
             icon_debounce_timer: Timer::default(),
             message_timer: Timer::default(),
             last_blur_hide: Cell::new(None),
+            pending_present_bounds: Cell::new(None),
             viewport_pending: Cell::new(false),
             picker_open: Cell::new(false),
             native_menu_open: Cell::new(false),
             drag_active: Cell::new(false),
-            focus_hook_attached: Cell::new(false),
             previewed_theme: Cell::new(0),
             previewed_imported: Cell::new(-1),
             preview_generation: Cell::new(0),
@@ -939,10 +941,7 @@ impl Application {
         self.ipc.notify_prefs_updated(self.host_hwnd);
         self.panel.invoke_close_dialog();
         if resized {
-            native::present(
-                self.panel.window(),
-                native::pointer_panel_rect(size.panel_dimensions()),
-            );
+            self.sync_native_window(native::pointer_panel_rect(size.panel_dimensions()));
         }
         if prefer_shell_changed {
             let _ = self.shell.send(Command::PauseIcons);
@@ -1325,6 +1324,51 @@ impl Application {
         self.paint_theme(theme);
     }
 
+    fn sync_native_window(&self, bounds: Option<panel_model::Rect>) -> bool {
+        if !self.session.borrow().visibility.expanded {
+            self.native_sync_timer.stop();
+            self.pending_present_bounds.set(None);
+            return false;
+        }
+        if native::attach_panel_hooks(self.panel.window(), panel_event) {
+            self.native_sync_timer.stop();
+            self.pending_present_bounds.set(None);
+            let _ = native::present(self.panel.window(), bounds);
+            if self.panel.get_dialog() == 0 {
+                self.panel.invoke_focus_search();
+            }
+            return true;
+        }
+        self.pending_present_bounds.set(bounds);
+        if !self.native_sync_timer.running() {
+            let _ = slint::invoke_from_event_loop(|| {
+                with_app(Self::retry_native_window_sync);
+            });
+            self.native_sync_timer
+                .start(TimerMode::Repeated, Duration::from_millis(16), || {
+                    with_app(Self::retry_native_window_sync);
+                });
+        }
+        false
+    }
+
+    fn retry_native_window_sync(&self) {
+        if !self.session.borrow().visibility.expanded {
+            self.native_sync_timer.stop();
+            self.pending_present_bounds.set(None);
+            return;
+        }
+        let bounds = self.pending_present_bounds.get();
+        if native::attach_panel_hooks(self.panel.window(), panel_event) {
+            self.native_sync_timer.stop();
+            self.pending_present_bounds.set(None);
+            let _ = native::present(self.panel.window(), bounds);
+            if self.panel.get_dialog() == 0 {
+                self.panel.invoke_focus_search();
+            }
+        }
+    }
+
     fn show(&self) {
         self.hibernate_timer.stop();
         self.last_blur_hide.set(None);
@@ -1357,16 +1401,12 @@ impl Application {
                 native::startup_error(&error.to_string());
                 return;
             }
-            if !self.focus_hook_attached.replace(true) {
-                native::attach_panel_hooks(self.panel.window(), panel_event);
-            }
             self.panel.set_query("".into());
             self.refresh();
             self.filter(true, false);
         }
-        native::present(self.panel.window(), bounds);
         self.panel.set_expanded(true);
-        if self.panel.get_dialog() == 0 {
+        if !self.sync_native_window(bounds) && self.panel.get_dialog() == 0 {
             self.panel.invoke_focus_search();
         }
         if self.watcher.borrow().is_none() {
@@ -1581,6 +1621,8 @@ impl Application {
             session.visibility.close()
         };
         let Some(token) = pending else { return };
+        self.native_sync_timer.stop();
+        self.pending_present_bounds.set(None);
         self.icon_debounce_timer.stop();
         let _ = self.shell.send(Command::PauseIcons);
         if self.panel.get_dialog() != 0 {
@@ -3487,7 +3529,7 @@ impl Application {
                         if invoked {
                             self.refresh();
                         } else if expanded {
-                            native::present(self.panel.window(), None);
+                            self.sync_native_window(None);
                         }
                     }
                     Err(error) => {
@@ -3497,7 +3539,7 @@ impl Application {
                                 .into(),
                         );
                         if expanded {
-                            native::present(self.panel.window(), None);
+                            self.sync_native_window(None);
                         }
                     }
                 }
@@ -3605,7 +3647,8 @@ fn panel_event(event: native::PanelEvent) {
                     && !app.native_menu_open.get()
                     && !app.drag_active.get()
                     && session.visibility.expanded
-                    && session.mutating.is_none();
+                    && session.mutating.is_none()
+                    && !native::is_window_foreground(app.panel.window());
                 drop(session);
                 if should_hide {
                     app.last_blur_hide.set(Some(Instant::now()));

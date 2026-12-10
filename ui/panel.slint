@@ -510,6 +510,19 @@ export component Panel inherits Window {
             return reject;
         }
 
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            enabled: root.expanded && root.dialog == 0 && root.auto-hide-on-blur;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down
+                    && (self.mouse-x < surface.x || self.mouse-x >= surface.x + surface.width
+                        || self.mouse-y < surface.y || self.mouse-y >= surface.y + surface.height)) {
+                    root.dismiss();
+                }
+            }
+        }
+
         surface := Rectangle {
             x: root.inset; y: root.inset + (root.expanded ? 0px : 9px);
             width: root.surface-width; height: max(1px, parent.height - 2 * root.inset);

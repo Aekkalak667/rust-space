@@ -43,25 +43,26 @@ use windows::Win32::System::Registry::{
     RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
-    WaitForMultipleObjects, WaitForSingleObject,
+    AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentThreadId, INFINITE,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetActiveWindow, SetFocus,
+    UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    DROPFILES, DragAcceptFiles, DragFinish, DragQueryFileW, FOLDERID_Desktop,
+    DROPFILES, DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, FOLDERID_Desktop,
     FOLDERID_LocalAppData, FOLDERID_PublicDesktop, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST,
     FOS_FORCEFILESYSTEM, FileOpenDialog, GetScaleFactorForMonitor, HDROP, IFileOpenDialog,
     KF_FLAG_DEFAULT, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SHGetKnownFolderPath,
-    SIGDN_FILESYSPATH, Shell_NotifyIconW, ShellExecuteW,
+    NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, RemoveWindowSubclass,
+    SHGetKnownFolderPath, SIGDN_FILESYSPATH, SetWindowSubclass, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Error, GUID, HRESULT, HSTRING, PCWSTR, PWSTR, Result, w};
@@ -104,6 +105,7 @@ const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
+const PANEL_SUBCLASS_ID: usize = 0x5253_5043;
 
 #[derive(Clone)]
 pub(crate) enum PanelEvent {
@@ -160,7 +162,7 @@ struct HostState {
 
 thread_local! {
     static HOST: RefCell<Option<HostState>> = const { RefCell::new(None) };
-    static PANEL_HOOK: RefCell<Option<(HWND, WNDPROC)>> = const { RefCell::new(None) };
+    static PANEL_HOOK_HWND: RefCell<Option<HWND>> = const { RefCell::new(None) };
     static PANEL_EVENT_SENDER: RefCell<Option<fn(PanelEvent)>> = const { RefCell::new(None) };
 }
 
@@ -1055,6 +1057,9 @@ unsafe extern "system" fn window_proc(
             if !is_authorized_panel_window(ctrl_hwnd, Some(panel_pid)) {
                 return LRESULT(0);
             }
+            unsafe {
+                let _ = AllowSetForegroundWindow(panel_pid);
+            }
             let (pending, hotkey_available) = HOST.with_borrow_mut(|state| {
                 let Some(state) = state else {
                     return (None, false);
@@ -1295,11 +1300,13 @@ unsafe extern "system" fn panel_ctrl_proc(
     LRESULT(0)
 }
 
-unsafe extern "system" fn panel_window_proc(
+unsafe extern "system" fn panel_subclass_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
+    subclass_id: usize,
+    _ref_data: usize,
 ) -> LRESULT {
     if message == WM_DROPFILES {
         let hdrop = HDROP(wparam.0 as _);
@@ -1314,27 +1321,22 @@ unsafe extern "system" fn panel_window_proc(
         }
         return LRESULT(0);
     }
-    if message == WM_ACTIVATE
-        && (wparam.0 & 0xffff) == WA_INACTIVE as usize
-        && let Some(send) = PANEL_EVENT_SENDER.with_borrow(|slot| *slot)
-    {
+    let deactivated = (message == WM_ACTIVATE && (wparam.0 & 0xffff) == WA_INACTIVE as usize)
+        || (message == WM_ACTIVATEAPP && wparam.0 == 0);
+    if deactivated && let Some(send) = PANEL_EVENT_SENDER.with_borrow(|slot| *slot) {
         send(PanelEvent::Deactivated);
     }
-    let previous = PANEL_HOOK.with_borrow(|slot| {
-        slot.filter(|(hooked, _)| *hooked == hwnd)
-            .and_then(|(_, proc)| proc)
-    });
     if message == WM_NCDESTROY {
-        PANEL_HOOK.with_borrow_mut(|slot| {
-            if slot.is_some_and(|(hooked, _)| hooked == hwnd) {
+        PANEL_HOOK_HWND.with_borrow_mut(|slot| {
+            if *slot == Some(hwnd) {
                 *slot = None;
             }
         });
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(panel_subclass_proc), subclass_id);
+        }
     }
-    match previous {
-        Some(proc) => unsafe { CallWindowProcW(Some(proc), hwnd, message, wparam, lparam) },
-        None => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 fn window_hwnd(window: &slint::Window) -> Option<HWND> {
@@ -1346,28 +1348,50 @@ fn window_hwnd(window: &slint::Window) -> Option<HWND> {
     }
 }
 
-pub(crate) fn attach_panel_hooks(window: &slint::Window, send: fn(PanelEvent)) {
+fn attach_panel_hooks_hwnd(hwnd: HWND, send: fn(PanelEvent)) -> bool {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return false;
+    }
     PANEL_EVENT_SENDER.with_borrow_mut(|slot| *slot = Some(send));
-    let Some(hwnd) = window_hwnd(window) else {
-        return;
-    };
-    PANEL_HOOK.with_borrow_mut(|slot| {
-        if slot.is_some_and(|(hooked, _)| hooked == hwnd) {
-            return;
+    PANEL_HOOK_HWND.with_borrow_mut(|slot| {
+        if *slot == Some(hwnd) {
+            return true;
         }
-        let previous = unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, panel_window_proc as *const () as isize)
+        if let Some(previous) = *slot
+            && unsafe { IsWindow(Some(previous)).as_bool() }
+        {
+            unsafe {
+                let _ =
+                    RemoveWindowSubclass(previous, Some(panel_subclass_proc), PANEL_SUBCLASS_ID);
+            }
+        }
+        let attached = unsafe {
+            SetWindowSubclass(hwnd, Some(panel_subclass_proc), PANEL_SUBCLASS_ID, 0).as_bool()
         };
-        if previous != 0 {
-            let prev_proc: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(previous) };
-            *slot = Some((hwnd, prev_proc));
+        if attached {
+            *slot = Some(hwnd);
             unsafe {
                 // Revoke winit's default OLE drop target so Explorer delivers WM_DROPFILES directly.
                 let _ = RevokeDragDrop(hwnd);
                 DragAcceptFiles(hwnd, true);
             }
         }
-    });
+        attached
+    })
+}
+
+pub(crate) fn attach_panel_hooks(window: &slint::Window, send: fn(PanelEvent)) -> bool {
+    let Some(hwnd) = window_hwnd(window) else {
+        return false;
+    };
+    attach_panel_hooks_hwnd(hwnd, send)
+}
+
+pub(crate) fn is_window_foreground(window: &slint::Window) -> bool {
+    let Some(hwnd) = window_hwnd(window) else {
+        return false;
+    };
+    unsafe { GetForegroundWindow() == hwnd }
 }
 
 pub(crate) fn release_capture() {
@@ -2226,14 +2250,47 @@ pub(crate) fn pointer_panel_rect(dimensions: (i32, i32)) -> Option<Rect> {
     }
 }
 
-pub(crate) fn present(window: &slint::Window, bounds: Option<Rect>) {
-    let Some(hwnd) = window_hwnd(window) else {
-        return;
-    };
+fn activate_window(hwnd: HWND) -> bool {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            let _ = SetActiveWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+        GetForegroundWindow() == hwnd
+    }
+}
+
+fn present_hwnd(hwnd: HWND, bounds: Option<Rect>) -> bool {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return false;
+    }
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let tool_style = (style & !(WS_EX_APPWINDOW.0 as isize)) | WS_EX_TOOLWINDOW.0 as isize;
-        let mut flags = SWP_NOACTIVATE;
+        let tool_style = (style & !((WS_EX_APPWINDOW.0 | WS_EX_NOACTIVATE.0) as isize))
+            | WS_EX_TOOLWINDOW.0 as isize;
+        let mut flags = SET_WINDOW_POS_FLAGS(0);
         if tool_style != style {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, tool_style);
             flags |= SWP_FRAMECHANGED;
@@ -2258,8 +2315,15 @@ pub(crate) fn present(window: &slint::Window, bounds: Option<Rect>) {
                 flags | SWP_NOMOVE | SWP_NOSIZE,
             ),
         };
-        let _ = SetForegroundWindow(hwnd);
+        activate_window(hwnd)
     }
+}
+
+pub(crate) fn present(window: &slint::Window, bounds: Option<Rect>) -> bool {
+    let Some(hwnd) = window_hwnd(window) else {
+        return false;
+    };
+    present_hwnd(hwnd, bounds)
 }
 
 pub(crate) fn animations_enabled() -> bool {
@@ -2289,7 +2353,40 @@ pub(crate) fn startup_error(detail: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{REG_DWORD, REG_SZ};
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetForegroundWindow,
+        GetShellWindow, GetWindowLongPtrW, RegisterClassW, SW_SHOW, SendMessageW, ShowWindow,
+        UnregisterClassW, WA_ACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WNDCLASSW,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    use windows::core::w;
+
+    use super::{PanelEvent, attach_panel_hooks_hwnd, present_hwnd};
+
+    thread_local! {
+        static TEST_DEACTIVATED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    unsafe extern "system" fn test_wnd_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    fn record_test_event(event: PanelEvent) {
+        if matches!(event, PanelEvent::Deactivated) {
+            TEST_DEACTIVATED.with(|count| count.set(count.get() + 1));
+        }
+    }
 
     #[test]
     fn parse_reg_dword_flag_decodes_zero_and_nonzero_and_rejects_invalid_types() {
@@ -2328,6 +2425,166 @@ mod tests {
     #[test]
     fn panel_ipc_is_host_alive_rejects_null_handle() {
         assert!(!super::PanelIpc::is_host_alive(0));
+    }
+
+    #[test]
+    fn attach_panel_hooks_rejects_null_hwnd() {
+        assert!(!attach_panel_hooks_hwnd(HWND::default(), record_test_event));
+    }
+
+    #[test]
+    fn panel_subclass_reports_wm_activate_and_wm_activateapp_deactivation_and_reattaches() {
+        let class_name = w!("RustSpaceBlurHookUnitTest");
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap().into();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: instance,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+
+            let hwnd1 = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_name,
+                w!("Test 1"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                64,
+                64,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .expect("create first test window");
+
+            TEST_DEACTIVATED.with(|count| count.set(0));
+            assert!(attach_panel_hooks_hwnd(hwnd1, record_test_event));
+            // Idempotent re-attach on same HWND succeeds without double-hooking.
+            assert!(attach_panel_hooks_hwnd(hwnd1, record_test_event));
+
+            let _ = SendMessageW(hwnd1, WM_ACTIVATE, Some(WPARAM(WA_ACTIVE as usize)), None);
+            let _ = SendMessageW(hwnd1, WM_ACTIVATEAPP, Some(WPARAM(1)), None);
+            assert_eq!(TEST_DEACTIVATED.with(Cell::get), 0);
+
+            let _ = SendMessageW(hwnd1, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None);
+            assert_eq!(TEST_DEACTIVATED.with(Cell::get), 1);
+
+            let _ = SendMessageW(hwnd1, WM_ACTIVATEAPP, Some(WPARAM(0)), None);
+            assert_eq!(TEST_DEACTIVATED.with(Cell::get), 2);
+
+            let _ = DestroyWindow(hwnd1);
+
+            // After WM_NCDESTROY, attaching to a new HWND must succeed cleanly.
+            let hwnd2 = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_name,
+                w!("Test 2"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                64,
+                64,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .expect("create second test window");
+
+            assert!(attach_panel_hooks_hwnd(hwnd2, record_test_event));
+            let _ = SendMessageW(hwnd2, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None);
+            assert_eq!(TEST_DEACTIVATED.with(Cell::get), 3);
+
+            let _ = DestroyWindow(hwnd2);
+            let _ = UnregisterClassW(class_name, Some(instance));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires interactive desktop session to test foreground activation"]
+    fn present_activates_panel_and_clicking_another_window_fires_deactivated() {
+        let class_name = w!("RustSpaceBlurLiveActivationTest");
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap().into();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: instance,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+
+            let panel_hwnd = CreateWindowExW(
+                WS_EX_APPWINDOW | WS_EX_NOACTIVATE,
+                class_name,
+                w!("Panel Test"),
+                WS_POPUP,
+                100,
+                100,
+                120,
+                120,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .expect("create panel test window");
+            let other_hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_name,
+                w!("Other Test"),
+                WS_POPUP,
+                260,
+                100,
+                120,
+                120,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .expect("create other test window");
+
+            let _ = ShowWindow(panel_hwnd, SW_SHOW);
+            let _ = ShowWindow(other_hwnd, SW_SHOW);
+
+            TEST_DEACTIVATED.with(|count| count.set(0));
+            assert!(attach_panel_hooks_hwnd(panel_hwnd, record_test_event));
+            let activated = present_hwnd(panel_hwnd, None);
+            let ex_style = GetWindowLongPtrW(panel_hwnd, GWL_EXSTYLE);
+            assert_ne!(ex_style & (WS_EX_TOOLWINDOW.0 as isize), 0);
+            assert_ne!(ex_style & (WS_EX_TOPMOST.0 as isize), 0);
+            assert_eq!(ex_style & (WS_EX_APPWINDOW.0 as isize), 0);
+            assert_eq!(ex_style & (WS_EX_NOACTIVATE.0 as isize), 0);
+            assert_eq!(
+                GetActiveWindow(),
+                panel_hwnd,
+                "expected panel_hwnd to become the active window"
+            );
+            if !GetShellWindow().0.is_null() {
+                assert!(
+                    activated && GetForegroundWindow() == panel_hwnd,
+                    "expected panel_hwnd to become foreground window in interactive session"
+                );
+            }
+
+            // Activating another window must trigger real WM_ACTIVATE(WA_INACTIVE) on panel_hwnd.
+            TEST_DEACTIVATED.with(|count| count.set(0));
+            let _ = super::activate_window(other_hwnd);
+            assert_eq!(GetActiveWindow(), other_hwnd);
+            assert!(
+                TEST_DEACTIVATED.with(Cell::get) >= 1,
+                "expected Deactivated event when focus moved to another window"
+            );
+
+            let _ = DestroyWindow(other_hwnd);
+            let _ = DestroyWindow(panel_hwnd);
+            let _ = UnregisterClassW(class_name, Some(instance));
+        }
     }
 
     #[test]
